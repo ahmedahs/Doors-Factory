@@ -41,7 +41,19 @@ export interface UsersListResponse {
   users: PublicUserAccount[];
 }
 
-let authTokenMemory: string | null = null;
+export const AUTH_TOKEN_STORAGE_KEY = 'ataa_direct_auth_token';
+export const AUTH_USER_STORAGE_KEY = 'ataa_logged_in_user';
+
+let authTokenMemory: string | null = (() => {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage access issues
+  }
+  return null;
+})();
 
 export function setApiAuthToken(token: string | null): void {
   authTokenMemory = token;
@@ -50,6 +62,44 @@ export function setApiAuthToken(token: string | null): void {
 
 export function getApiAuthToken(): string | null {
   return authTokenMemory;
+}
+
+export function saveStoredAuthSession(token: string, user: PublicUserAccount): void {
+  setApiAuthToken(token);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+      window.localStorage.setItem(AUTH_USER_STORAGE_KEY, JSON.stringify(user));
+    }
+  } catch {
+    // ignore storage access issues
+  }
+}
+
+export function loadStoredAuthSession(): { token: string; user: PublicUserAccount } | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const token = window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+    const rawUser = window.localStorage.getItem(AUTH_USER_STORAGE_KEY);
+    if (!token || !rawUser) return null;
+    const parsed = JSON.parse(rawUser) as PublicUserAccount;
+    if (!parsed || typeof parsed.username !== 'string') return null;
+    return { token, user: parsed };
+  } catch {
+    return null;
+  }
+}
+
+export function clearStoredAuthSession(): void {
+  setApiAuthToken(null);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+      window.localStorage.removeItem(AUTH_USER_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage access issues
+  }
 }
 
 async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {

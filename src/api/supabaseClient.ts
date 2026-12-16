@@ -25,8 +25,21 @@ import type { BootstrapResponse, UsersListResponse } from './client';
 const VITE_SUPABASE_URL = String(import.meta.env.VITE_SUPABASE_URL || '').trim();
 const VITE_SUPABASE_ANON_KEY = String(import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
 
+const AUTH_TOKEN_STORAGE_KEY = 'ataa_direct_auth_token';
+
+function readStoredDirectToken(): string | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage access issues
+  }
+  return null;
+}
+
 let supabaseClientInstance: SupabaseClient | null = null;
-let directAuthToken: string | null = null;
+let directAuthToken: string | null = readStoredDirectToken();
 
 export function isDirectSupabaseEnabled(): boolean {
   return VITE_SUPABASE_URL.startsWith('http') && VITE_SUPABASE_ANON_KEY.length > 20;
@@ -34,6 +47,17 @@ export function isDirectSupabaseEnabled(): boolean {
 
 export function setSupabaseAuthToken(token: string | null): void {
   directAuthToken = token;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      if (token) {
+        window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+      } else {
+        window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+      }
+    }
+  } catch {
+    // ignore storage access issues
+  }
 }
 
 function getClient(): SupabaseClient {

@@ -22,6 +22,7 @@ import {
   BarChart3,
   Plus,
   ArrowRight,
+  Loader2,
 } from 'lucide-react';
 import {
   BomDoorType,
@@ -78,7 +79,14 @@ import {
 } from './utils/warehouseBom';
 import { exportOrdersToXlsx, importOrdersFromXlsx } from './utils/excel';
 import { hasPerm, ROLE_LABELS } from './utils/permissions';
-import { api, setApiAuthToken } from './api/client';
+import {
+  api,
+  clearStoredAuthSession,
+  getApiAuthToken,
+  loadStoredAuthSession,
+  saveStoredAuthSession,
+  setApiAuthToken,
+} from './api/client';
 import { OrderForm } from './components/OrderForm';
 import { OrdersTable } from './components/OrdersTable';
 import {
@@ -177,7 +185,7 @@ export default function App() {
   };
 
   const resetSessionToLogin = () => {
-    setApiAuthToken(null);
+    clearStoredAuthSession();
     setCurrentUser(null);
     setOrders([]);
     setWarehouseItems([]);
@@ -192,7 +200,11 @@ export default function App() {
   const handleApiError = (err: unknown, fallback = 'تعذّر تنفيذ العملية على الخادم.') => {
     const msg = err instanceof Error ? err.message : fallback;
     showToast(msg);
-    if (msg.includes('انتهت صلاحية') || msg.includes('يرجى تسجيل الدخول')) {
+    if (
+      msg.includes('انتهت صلاحية') ||
+      msg.includes('يرجى تسجيل الدخول') ||
+      msg.includes('الحساب غير موجود أو موقوف')
+    ) {
       resetSessionToLogin();
     }
   };
@@ -273,11 +285,18 @@ export default function App() {
     }
   };
 
-  const hydrateFromServer = async (keepSelection = false, userForFallback?: PublicUserAccount) => {
+  const hydrateFromServer = async (
+    keepSelection = false,
+    userForFallback?: PublicUserAccount
+  ): Promise<boolean> => {
     setIsRefreshing(true);
     try {
       const data = await api.getBootstrap();
       setCurrentUser(data.user);
+      const activeToken = getApiAuthToken();
+      if (activeToken) {
+        saveStoredAuthSession(activeToken, data.user);
+      }
       setOrders(data.orders);
       setLists(data.lists);
       setWarehouseItems(data.warehouseItems);
@@ -292,6 +311,7 @@ export default function App() {
       await saveCachedSnapshot(data.user.username, data);
       await refreshOutboxBadge(data.user.username);
       setAuthState('ready');
+      return true;
     } catch (err) {
       const fallbackUser = userForFallback || currentUser;
       if (fallbackUser && isLikelyNetworkError(err)) {
@@ -312,10 +332,11 @@ export default function App() {
           await refreshOutboxBadge(cached.data.user.username);
           setAuthState('ready');
           showToast('تم فتح آخر نسخة مخزنة للعمل بدون نت (أوفلاين)');
-          return;
+          return true;
         }
       }
       handleApiError(err, 'تعذّر تحميل البيانات من الخادم.');
+      return false;
     } finally {
       setIsRefreshing(false);
     }
@@ -381,6 +402,19 @@ export default function App() {
   useEffect(() => {
     let active = true;
     (async () => {
+      const savedSession = loadStoredAuthSession();
+      if (savedSession) {
+        setApiAuthToken(savedSession.token);
+        setCurrentUser(savedSession.user);
+        const restored = await hydrateFromServer(false, savedSession.user);
+        if (!active) return;
+        if (restored) {
+          return;
+        }
+        clearStoredAuthSession();
+        setCurrentUser(null);
+      }
+
       try {
         const status = await api.getAuthStatus();
         if (!active) return;
@@ -395,7 +429,7 @@ export default function App() {
   }, []);
 
   const handleAuthenticated = async (token: string, user: PublicUserAccount) => {
-    setApiAuthToken(token);
+    saveStoredAuthSession(token, user);
     setCurrentUser(user);
     await hydrateFromServer(false, user);
     showToast(`مرحباً بك، ${user.fullName}`);
@@ -1146,8 +1180,9 @@ export default function App() {
   if (authState === 'checking') {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6" dir="rtl">
-        <div className="bg-white border border-slate-200 rounded-2xl px-6 py-5 text-sm font-bold text-slate-700 shadow-sm">
-          جاري الاتصال بالخادم...
+        <div className="bg-white border border-slate-200 rounded-2xl px-6 py-5 flex items-center gap-3 text-sm font-bold text-slate-700 shadow-sm">
+          <Loader2 className="w-5 h-5 animate-spin text-teal-700 shrink-0" />
+          <span>جاري استعادة الجلسة والاتصال بالخادم...</span>
         </div>
       </div>
     );
@@ -1911,7 +1946,7 @@ export default function App() {
           onClose={() => setShowUsersModal(false)}
           onNotify={showToast}
           onSessionRefreshed={(token, updatedUser) => {
-            setApiAuthToken(token);
+            saveStoredAuthSession(token, updatedUser);
             setCurrentUser(updatedUser);
           }}
         />
