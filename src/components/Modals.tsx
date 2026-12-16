@@ -1863,37 +1863,35 @@ export const DeliveryModal: React.FC<DeliveryModalProps> = ({
       return;
     }
 
-    const errs: string[] = [];
-    if (summary.totDoors + doorsQty > producedTotals.doors) {
-      errs.push(
-        `الأبواب: المصنّع (${producedTotals.doors})، المستلم سابقاً (${summary.totDoors})، المتاح للتسليم (${Math.max(0, producedTotals.doors - summary.totDoors)}).`
-      );
-    } else if ((order.doorsCount || 0) > 0 && summary.totDoors + doorsQty > order.doorsCount) {
-      errs.push(
-        `الأبواب: المطلوب بالطلب (${order.doorsCount})، المستلم سابقاً (${summary.totDoors}).`
-      );
-    }
-    if (summary.totJar + jarQty > producedTotals.jarjooba) {
-      errs.push(
-        `الجراجيب: المصنّع (${producedTotals.jarjooba})، المستلم سابقاً (${summary.totJar})، المتاح للتسليم (${Math.max(0, producedTotals.jarjooba - summary.totJar)}).`
-      );
-    } else if ((order.jarjoobaCount || 0) > 0 && summary.totJar + jarQty > order.jarjoobaCount) {
-      errs.push(
-        `الجراجيب: المطلوب بالطلب (${order.jarjoobaCount})، المستلم سابقاً (${summary.totJar}).`
-      );
-    }
-    if (summary.totCov + covQty > producedTotals.covers) {
-      errs.push(
-        `الكفرات: المصنّع (${producedTotals.covers})، المستلم سابقاً (${summary.totCov})، المتاح للتسليم (${Math.max(0, producedTotals.covers - summary.totCov)}).`
-      );
-    } else if ((order.coversCount || 0) > 0 && summary.totCov + covQty > order.coversCount) {
-      errs.push(
-        `الكفرات: المطلوب بالطلب (${order.coversCount})، المستلم سابقاً (${summary.totCov}).`
-      );
-    }
-    if (errs.length > 0) {
-      setFormError(`لا يمكن تسليم كمية تتجاوز المصنّع أو المطلوب: ${errs.join(' | ')}`);
-      return;
+    const checks = [
+      {
+        label: 'الأبواب',
+        nextDel: summary.totDoors + doorsQty,
+        ordered: Math.max(0, Number(order.doorsCount) || 0),
+        produced: producedTotals.doors,
+      },
+      {
+        label: 'الجراجيب',
+        nextDel: summary.totJar + jarQty,
+        ordered: Math.max(0, Number(order.jarjoobaCount) || 0),
+        produced: producedTotals.jarjooba,
+      },
+      {
+        label: 'الكفرات',
+        nextDel: summary.totCov + covQty,
+        ordered: Math.max(0, Number(order.coversCount) || 0),
+        produced: producedTotals.covers,
+      },
+    ];
+    for (const c of checks) {
+      if (c.nextDel > c.ordered) {
+        setFormError(`التسليم أكبر من الطلب (${c.label}: المطلوب ${c.ordered}، المسلم ${c.nextDel})`);
+        return;
+      }
+      if (c.nextDel > c.produced) {
+        setFormError(`التسليم أكبر من التصنيع (${c.label}: المصنّع ${c.produced}، المسلم ${c.nextDel})`);
+        return;
+      }
     }
     setFormError(null);
 
@@ -2611,14 +2609,7 @@ export const ProductionModal: React.FC<ProductionModalProps> = ({
     e.preventDefault();
     if (doorsQty <= 0 && jarQty <= 0 && covQty <= 0) return;
     setProdError(null);
-    const exceedsDoors = totals.doors + doorsQty > (order.doorsCount || 0);
-    const exceedsJar = totals.jarjooba + jarQty > (order.jarjoobaCount || 0);
-    const exceedsCov = totals.covers + covQty > (order.coversCount || 0);
-    if ((exceedsDoors || exceedsJar || exceedsCov) && !pendingSurplusConfirm) {
-      setPendingSurplusConfirm(true);
-      return;
-    }
-    commitBatch(exceedsDoors || exceedsJar || exceedsCov);
+    commitBatch(true);
   };
 
   const handleDeleteLog = (id: string) => {

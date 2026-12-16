@@ -20,7 +20,7 @@ import type {
   WarehouseItemKind,
   WarehouseMovement,
 } from '../types';
-import type { BootstrapResponse, UsersListResponse } from './client';
+import type { BootstrapDeltaResponse, BootstrapResponse, UsersListResponse } from './client';
 
 const VITE_SUPABASE_URL = String(import.meta.env.VITE_SUPABASE_URL || '').trim();
 const VITE_SUPABASE_ANON_KEY = String(import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
@@ -146,6 +146,33 @@ export const supabaseApi = {
       { p_token: directAuthToken || '' }
     ),
 
+  getBootstrapDelta: async (
+    knownHash?: string,
+    knownOrderHashes?: Record<string, string>
+  ): Promise<BootstrapDeltaResponse> => {
+    try {
+      return await callRpc<BootstrapDeltaResponse>('pwa_bootstrap_delta', {
+        p_token: directAuthToken || '',
+        p_known_hash: knownHash || '',
+        p_known_order_hashes: knownOrderHashes || {},
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      // Fallback gracefully if Supabase SQL hasn't added pwa_bootstrap_delta yet
+      if (
+        msg.includes('pwa_bootstrap_delta') ||
+        msg.includes('could not find the function') ||
+        msg.includes('does not exist')
+      ) {
+        const full = await callRpc<BootstrapResponse>('pwa_bootstrap', {
+          p_token: directAuthToken || '',
+        });
+        return { unchanged: false, ...full };
+      }
+      throw err;
+    }
+  },
+
   getSyncStatus: async (): Promise<SyncStatusInfo> => {
     const boot = await callRpc<{
       orders?: DoorOrder[];
@@ -168,7 +195,7 @@ export const supabaseApi = {
       touchedCritical: WarehouseItem[];
     }>('createOrder', order as unknown as Record<string, unknown>),
 
-  updateOrder: (id: string, order: DoorOrder, expectedUpdatedAt?: string) =>
+  updateOrder: (id: string, order: Partial<DoorOrder>, expectedUpdatedAt?: string) =>
     callMutate<{
       order: DoorOrder;
       warehouseItems: WarehouseItem[];

@@ -130,6 +130,44 @@ export function getOrderProducedTotals(order: DoorOrder): {
   );
 }
 
+/**
+ * Validates that delivered quantities never exceed ordered quantities or manufactured quantities
+ * across all 3 categories (doors, jarjooba, covers). Manufacturing itself is open and may exceed order.
+ */
+export function validateOrderDelivery(order: DoorOrder): string | null {
+  const produced = getOrderProducedTotals(order);
+  const categories = [
+    {
+      label: 'الأبواب',
+      ordered: Math.max(0, Number(order.doorsCount) || 0),
+      produced: produced.doors,
+      delivered: Math.max(0, Number(order.deliveredDoors) || 0),
+    },
+    {
+      label: 'الجراجيب',
+      ordered: Math.max(0, Number(order.jarjoobaCount) || 0),
+      produced: produced.jarjooba,
+      delivered: Math.max(0, Number(order.deliveredJarjooba) || 0),
+    },
+    {
+      label: 'الكفرات',
+      ordered: Math.max(0, Number(order.coversCount) || 0),
+      produced: produced.covers,
+      delivered: Math.max(0, Number(order.deliveredCovers) || 0),
+    },
+  ];
+
+  for (const cat of categories) {
+    if (cat.delivered > cat.ordered) {
+      return `التسليم أكبر من الطلب (${cat.label}: المسلم ${cat.delivered} / المطلوب ${cat.ordered})`;
+    }
+    if (cat.delivered > cat.produced) {
+      return `التسليم أكبر من التصنيع (${cat.label}: المسلم ${cat.delivered} / المصنّع ${cat.produced})`;
+    }
+  }
+  return null;
+}
+
 export function formatUsd(amount: number): string {
   return amount.toLocaleString('en-US', {
     minimumFractionDigits: 2,

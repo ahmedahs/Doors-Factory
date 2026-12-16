@@ -23,7 +23,9 @@ import {
   calculateOrder,
   formatIqd,
   formatUsd,
+  getOrderProducedTotals,
   isOrderPendingSiraj,
+  validateOrderDelivery,
 } from '../utils/calculations';
 import {
   computeOrderMaterialPlan,
@@ -848,6 +850,25 @@ export const OrderForm: React.FC<OrderFormProps> = ({
               </select>
             </div>
           </div>
+
+          {isEditing && (() => {
+            const produced = getOrderProducedTotals(order);
+            const delErr = validateOrderDelivery(order);
+            return (
+              <div
+                className={`mb-3 px-3 py-2 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                  delErr
+                    ? 'bg-rose-50 border-rose-200 text-rose-800 font-bold'
+                    : 'bg-slate-50 border-slate-200 text-slate-700'
+                }`}
+              >
+                <span className="font-mono-tabular">
+                  أبواب: مطلوب {order.doorsCount} · مصنّع {produced.doors} · مسلّم {order.deliveredDoors} | جراجيب: مطلوب {order.jarjoobaCount} · مصنّع {produced.jarjooba} · مسلّم {order.deliveredJarjooba} | كفرات: مطلوب {order.coversCount} · مصنّع {produced.covers} · مسلّم {order.deliveredCovers}
+                </span>
+                {delErr && <span className="text-rose-700">{delErr}</span>}
+              </div>
+            );
+          })()}
 
           {isEditing && (order.sirajSold || isOrderPendingSiraj(order)) && (
             <div

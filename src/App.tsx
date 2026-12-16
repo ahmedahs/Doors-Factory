@@ -72,6 +72,7 @@ import {
   createEmptyOrder,
   isOrderPendingSiraj,
   parseCsvToOrders,
+  validateOrderDelivery,
 } from './utils/calculations';
 import {
   computeCriticalWarehouseItems,
@@ -81,6 +82,7 @@ import { exportOrdersToXlsx, importOrdersFromXlsx } from './utils/excel';
 import { hasPerm, ROLE_LABELS } from './utils/permissions';
 import {
   api,
+  BootstrapResponse,
   clearStoredAuthSession,
   getApiAuthToken,
   loadStoredAuthSession,
@@ -109,13 +111,18 @@ import {
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
+  buildOrderHashMap,
+  computeOrderContentHash,
+  diffOrderFields,
   enqueueOutboxAction,
   isLikelyNetworkError,
   listOutboxActions,
   loadCachedSnapshot,
+  loadSyncMeta,
   OfflineOutboxItem,
   removeOutboxAction,
   saveCachedSnapshot,
+  saveSyncMeta,
 } from './utils/offlineSync';
 
 function getNextOrderNumber(orders: DoorOrder[]): string {
@@ -176,6 +183,9 @@ export default function App() {
 
   const csvImportRef = useRef<HTMLInputElement>(null);
   const flushingRef = useRef(false);
+  const lastSyncedOrderHashesRef = useRef<Record<string, string>>({});
+  const lastServerHashRef = useRef<string>('');
+  const lastServerOrderHashesRef = useRef<Record<string, string>>({});
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -186,6 +196,9 @@ export default function App() {
 
   const resetSessionToLogin = () => {
     clearStoredAuthSession();
+    lastSyncedOrderHashesRef.current = {};
+    lastServerHashRef.current = '';
+    lastServerOrderHashesRef.current = {};
     setCurrentUser(null);
     setOrders([]);
     setWarehouseItems([]);
@@ -248,13 +261,18 @@ export default function App() {
       case 'createOrder':
         await api.createOrder(p as unknown as DoorOrder);
         break;
-      case 'updateOrder':
+      case 'updateOrder': {
+        const ordPayload = p.order as Partial<DoorOrder> | undefined;
+        if (!ordPayload || Object.keys(ordPayload).length === 0) {
+          break;
+        }
         await api.updateOrder(
           String(p.id),
-          p.order as DoorOrder,
+          ordPayload,
           typeof p.expectedUpdatedAt === 'string' ? p.expectedUpdatedAt : undefined
         );
         break;
+      }
       case 'deleteOrder':
         await api.deleteOrder(String(p.id));
         break;
@@ -285,33 +303,139 @@ export default function App() {
     }
   };
 
+  const applyBootstrappedSnapshot = async (
+    data: BootstrapResponse,
+    keepSelection: boolean,
+    serverHash?: string,
+    orderServerHashes?: Record<string, string>
+  ) => {
+    setCurrentUser(data.user);
+    const activeToken = getApiAuthToken();
+    if (activeToken) {
+      saveStoredAuthSession(activeToken, data.user);
+    }
+    setOrders(data.orders);
+    setLists(data.lists);
+    setWarehouseItems(data.warehouseItems);
+    setWarehouseMovements(data.warehouseMovements);
+    setBomRules(data.bomRules);
+    setProductionStock(data.productionStock);
+    setProductionStockMovements(data.productionStockMovements);
+    if (!keepSelection) {
+      setSelectedOrderId(null);
+      setFormOrder(createEmptyOrder(getNextOrderNumber(data.orders)));
+    }
+    const orderHashes = await buildOrderHashMap(data.orders);
+    lastSyncedOrderHashesRef.current = orderHashes;
+    if (serverHash !== undefined) {
+      lastServerHashRef.current = serverHash;
+    }
+    if (orderServerHashes !== undefined) {
+      lastServerOrderHashesRef.current = orderServerHashes;
+    }
+    await saveCachedSnapshot(data.user.username, data);
+    await saveSyncMeta(data.user.username, {
+      serverHash: lastServerHashRef.current,
+      lastSyncedAt: data.lastSyncedAt || new Date().toISOString(),
+      orderHashes,
+      orderServerHashes: lastServerOrderHashesRef.current,
+    });
+    await refreshOutboxBadge(data.user.username);
+    setAuthState('ready');
+  };
+
   const hydrateFromServer = async (
     keepSelection = false,
     userForFallback?: PublicUserAccount
-  ): Promise<boolean> => {
+  ): Promise<'unchanged' | 'updated' | 'offline' | false> => {
     setIsRefreshing(true);
     try {
-      const data = await api.getBootstrap();
-      setCurrentUser(data.user);
-      const activeToken = getApiAuthToken();
-      if (activeToken) {
-        saveStoredAuthSession(activeToken, data.user);
+      const targetUsername = userForFallback?.username || currentUser?.username || '';
+      const cachedBefore = targetUsername ? await loadCachedSnapshot(targetUsername) : null;
+      if (targetUsername && !lastServerHashRef.current) {
+        const meta = await loadSyncMeta(targetUsername);
+        if (meta && cachedBefore) {
+          lastServerHashRef.current = meta.serverHash || '';
+          lastServerOrderHashesRef.current = meta.orderServerHashes || {};
+          lastSyncedOrderHashesRef.current = meta.orderHashes || {};
+        }
       }
-      setOrders(data.orders);
-      setLists(data.lists);
-      setWarehouseItems(data.warehouseItems);
-      setWarehouseMovements(data.warehouseMovements);
-      setBomRules(data.bomRules);
-      setProductionStock(data.productionStock);
-      setProductionStockMovements(data.productionStockMovements);
-      if (!keepSelection) {
-        setSelectedOrderId(null);
-        setFormOrder(createEmptyOrder(getNextOrderNumber(data.orders)));
+
+      const deltaRes = await api.getBootstrapDelta(
+        cachedBefore ? lastServerHashRef.current : '',
+        cachedBefore ? lastServerOrderHashesRef.current : {}
+      );
+
+      if (deltaRes.unchanged && cachedBefore) {
+        // Zero-download path: hash matched server, hydrate from cache if needed
+        if (authState !== 'ready' || orders.length === 0) {
+          await applyBootstrappedSnapshot(
+            cachedBefore.data,
+            keepSelection,
+            deltaRes.serverHash || lastServerHashRef.current,
+            lastServerOrderHashesRef.current
+          );
+        } else {
+          setAuthState('ready');
+        }
+        return 'unchanged';
       }
-      await saveCachedSnapshot(data.user.username, data);
-      await refreshOutboxBadge(data.user.username);
-      setAuthState('ready');
-      return true;
+
+      if (deltaRes.delta && cachedBefore) {
+        // Delta merge path: apply ONLY changed rows and removed order IDs
+        const baseOrders = orders.length > 0 ? orders : cachedBefore.data.orders;
+        const changedMap = new Map<string, DoorOrder>();
+        for (const co of deltaRes.changedOrders || []) {
+          changedMap.set(co.id, co);
+        }
+        let mergedOrders: DoorOrder[];
+        if (Array.isArray(deltaRes.presentOrderIds)) {
+          const existingById = new Map(baseOrders.map((o) => [o.id, o]));
+          mergedOrders = deltaRes.presentOrderIds
+            .map((id) => changedMap.get(id) || existingById.get(id))
+            .filter((o): o is DoorOrder => Boolean(o));
+        } else {
+          const updatedExisting = baseOrders.map((o) => changedMap.get(o.id) || o);
+          const existingIds = new Set(baseOrders.map((o) => o.id));
+          const newlyAdded = (deltaRes.changedOrders || []).filter((co) => !existingIds.has(co.id));
+          mergedOrders = [...newlyAdded, ...updatedExisting];
+        }
+
+        const mergedSnapshot: BootstrapResponse = {
+          user: deltaRes.user || cachedBefore.data.user,
+          orders: mergedOrders,
+          lists: deltaRes.lists || cachedBefore.data.lists,
+          warehouseItems: deltaRes.warehouseItems ?? cachedBefore.data.warehouseItems,
+          warehouseMovements: deltaRes.warehouseMovements ?? cachedBefore.data.warehouseMovements,
+          bomRules: deltaRes.bomRules ?? cachedBefore.data.bomRules,
+          productionStock: deltaRes.productionStock ?? cachedBefore.data.productionStock,
+          productionStockMovements:
+            deltaRes.productionStockMovements ?? cachedBefore.data.productionStockMovements,
+          serverHash: deltaRes.serverHash,
+          orderServerHashes: deltaRes.orderServerHashes,
+          lastSyncedAt: deltaRes.lastSyncedAt,
+        };
+        await applyBootstrappedSnapshot(
+          mergedSnapshot,
+          keepSelection,
+          deltaRes.serverHash || '',
+          deltaRes.orderServerHashes || {}
+        );
+        return 'updated';
+      }
+
+      // Full initial bootstrap fallback (first login or server hash unavailable)
+      const fullData: BootstrapResponse = deltaRes.user && Array.isArray(deltaRes.orders)
+        ? (deltaRes as unknown as BootstrapResponse)
+        : await api.getBootstrap();
+
+      await applyBootstrappedSnapshot(
+        fullData,
+        keepSelection,
+        deltaRes.serverHash ?? fullData.serverHash ?? '',
+        deltaRes.orderServerHashes ?? fullData.orderServerHashes ?? {}
+      );
+      return 'updated';
     } catch (err) {
       const fallbackUser = userForFallback || currentUser;
       if (fallbackUser && isLikelyNetworkError(err)) {
@@ -325,6 +449,7 @@ export default function App() {
           setBomRules(cached.data.bomRules);
           setProductionStock(cached.data.productionStock);
           setProductionStockMovements(cached.data.productionStockMovements);
+          lastSyncedOrderHashesRef.current = await buildOrderHashMap(cached.data.orders);
           if (!keepSelection) {
             setSelectedOrderId(null);
             setFormOrder(createEmptyOrder(getNextOrderNumber(cached.data.orders)));
@@ -332,7 +457,7 @@ export default function App() {
           await refreshOutboxBadge(cached.data.user.username);
           setAuthState('ready');
           showToast('تم فتح آخر نسخة مخزنة للعمل بدون نت (أوفلاين)');
-          return true;
+          return 'offline';
         }
       }
       handleApiError(err, 'تعذّر تحميل البيانات من الخادم.');
@@ -356,26 +481,35 @@ export default function App() {
       let syncedCount = 0;
       for (const item of queued) {
         try {
+          if (item.action === 'updateOrder') {
+            const p = item.payload as { id?: string; order?: Partial<DoorOrder> };
+            if (!p?.order || Object.keys(p.order).length === 0) {
+              await removeOutboxAction(item.id);
+              continue;
+            }
+          }
           await executeOutboxItem(item);
           await removeOutboxAction(item.id);
           syncedCount++;
+          lastServerHashRef.current = '';
         } catch (err) {
           if (isLikelyNetworkError(err)) {
             throw err;
           }
-          // Non-network validation/conflict error: drop faulty item or stop? Remove so queue isn't wedged and report
           await removeOutboxAction(item.id);
           showToast(`تعذّر مزامنة (${item.label}): ${err instanceof Error ? err.message : 'تعارض'}`);
         }
       }
       await refreshOutboxBadge(currentUser.username);
-      await hydrateFromServer(true, currentUser);
+      const syncResult = await hydrateFromServer(true, currentUser);
       if (!silent || syncedCount > 0) {
-        showToast(
-          syncedCount > 0
-            ? `تمت المزامنة السحابية ورفع ${syncedCount} تعديل بنجاح`
-            : 'تمت المزامنة والتحديث مع الخادم بنجاح'
-        );
+        if (syncedCount > 0) {
+          showToast(`تمت المزامنة السحابية ورفع ${syncedCount} تعديل بنجاح`);
+        } else if (syncResult === 'unchanged') {
+          showToast('البيانات متطابقة تماماً — لا توجد تغييرات للرفع أو التحميل');
+        } else {
+          showToast('تمت المزامنة وتحديث التغييرات مع الخادم بنجاح');
+        }
       }
     } catch (err) {
       if (!silent) {
@@ -408,7 +542,7 @@ export default function App() {
         setCurrentUser(savedSession.user);
         const restored = await hydrateFromServer(false, savedSession.user);
         if (!active) return;
-        if (restored) {
+        if (restored !== false) {
           return;
         }
         clearStoredAuthSession();
@@ -533,6 +667,12 @@ export default function App() {
       setValidationError('يرجى إدخال عدد الأبواب أو القطع المطلوبة.');
       return false;
     }
+    const deliveryErr = validateOrderDelivery(formOrder);
+    if (deliveryErr) {
+      setValidationError(deliveryErr);
+      showToast(deliveryErr);
+      return false;
+    }
     setValidationError(null);
     return true;
   };
@@ -590,6 +730,8 @@ export default function App() {
       setFormOrder(res.order);
       setWarehouseItems(res.warehouseItems);
       if (canWarehouse) setWarehouseMovements(res.warehouseMovements);
+      lastSyncedOrderHashesRef.current[res.order.id] = await computeOrderContentHash(res.order);
+      lastServerHashRef.current = '';
       await persistCurrentSnapshotToOffline(
         nextOrders,
         lists,
@@ -622,6 +764,22 @@ export default function App() {
   const handleUpdate = async () => {
     if (!canOrdersEdit || !selectedOrderId) return;
     if (!validateForm()) return;
+    const baseOrder = orders.find((o) => o.id === selectedOrderId);
+    const nextHash = await computeOrderContentHash(formOrder);
+    const prevHash =
+      lastSyncedOrderHashesRef.current[selectedOrderId] ||
+      (baseOrder ? await computeOrderContentHash(baseOrder) : '');
+    if (prevHash && nextHash === prevHash) {
+      showToast('لم تتغير بيانات الطلب — تم تخطي الرفع');
+      return;
+    }
+
+    const deltaFields = diffOrderFields(baseOrder, formOrder);
+    if (Object.keys(deltaFields).length === 0) {
+      showToast('لم تتغير بيانات الطلب — تم تخطي الرفع');
+      return;
+    }
+
     const expectedUpdatedAt = formOrder.updatedAt;
     const offlineUpdated: DoorOrder = {
       ...formOrder,
@@ -630,12 +788,14 @@ export default function App() {
     };
     try {
       if (!isOnline) throw new TypeError('offline');
-      const res = await api.updateOrder(selectedOrderId, formOrder, expectedUpdatedAt);
+      const res = await api.updateOrder(selectedOrderId, deltaFields, expectedUpdatedAt);
       const nextOrders = orders.map((o) => (o.id === selectedOrderId ? res.order : o));
       setOrders(nextOrders);
       setFormOrder(res.order);
       setWarehouseItems(res.warehouseItems);
       if (canWarehouse) setWarehouseMovements(res.warehouseMovements);
+      lastSyncedOrderHashesRef.current[res.order.id] = await computeOrderContentHash(res.order);
+      lastServerHashRef.current = '';
       await persistCurrentSnapshotToOffline(
         nextOrders,
         lists,
@@ -658,7 +818,7 @@ export default function App() {
         await queueOffline(
           'updateOrder',
           `تعديل #${offlineUpdated.orderNumber}`,
-          { id: selectedOrderId, order: offlineUpdated, expectedUpdatedAt },
+          { id: selectedOrderId, order: deltaFields, expectedUpdatedAt },
           nextOrders
         );
         return;
@@ -727,6 +887,10 @@ export default function App() {
     setProductionModalOrder((prev) => (prev && prev.id === updated.id ? updated : prev));
     setSirajModalOrder((prev) => (prev && prev.id === updated.id ? updated : prev));
     setDetailsModalOrder((prev) => (prev && prev.id === updated.id ? updated : prev));
+    lastServerHashRef.current = '';
+    void computeOrderContentHash(updated).then((h) => {
+      lastSyncedOrderHashesRef.current[updated.id] = h;
+    });
   };
 
   const handleSaveDelivery = async (

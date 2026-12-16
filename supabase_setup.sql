@@ -37,35 +37,15 @@ DROP POLICY IF EXISTS "allow_anon_read_app_store" ON public.app_store;
 DROP POLICY IF EXISTS "allow_anon_write_app_store" ON public.app_store;
 DROP POLICY IF EXISTS "Allow all for anon" ON public.app_store;
 
--- 4) Helper: PBKDF2-HMAC-SHA256 (120,000 iterations, 64-hex) matching Desktop PyQt6 exactly
-CREATE OR REPLACE FUNCTION public._pwa_pbkdf2_sha256(p_password text, p_salt_hex text)
+-- 4) Helper: Fast Salted SHA256 (SHA256(salt_bytes + password).hex(), 16-byte random hex salt)
+CREATE OR REPLACE FUNCTION public._pwa_sha256_salted(p_password text, p_salt_hex text)
 RETURNS text
-LANGUAGE plpgsql
+LANGUAGE sql
 IMMUTABLE
 STRICT
 SET search_path = public, extensions
-SET statement_timeout = '15s'
 AS $$
-DECLARE
-  pw_bytes bytea := convert_to(p_password, 'UTF8');
-  salt_bytes bytea := decode(p_salt_hex, 'hex');
-  u bytea;
-  acc bit(256);
-  i int;
-  k int;
-  out_hex text := '';
-BEGIN
-  u := hmac(salt_bytes || decode('00000001', 'hex'), pw_bytes, 'sha256');
-  acc := ('x' || encode(u, 'hex'))::bit(256);
-  FOR i IN 2..120000 LOOP
-    u := hmac(u, pw_bytes, 'sha256');
-    acc := acc # ('x' || encode(u, 'hex'))::bit(256);
-  END LOOP;
-  FOR k IN 0..15 LOOP
-    out_hex := out_hex || lpad(to_hex((substring(acc FROM (k * 16 + 1) FOR 16)::bit(16))::int), 4, '0');
-  END LOOP;
-  RETURN out_hex;
-END;
+  SELECT encode(digest(decode(p_salt_hex, 'hex') || convert_to(p_password, 'UTF8'), 'sha256'), 'hex');
 $$;
 
 CREATE OR REPLACE FUNCTION public._pwa_verify_password(p_password text, p_expected_hash text, p_salt_hex text)
@@ -73,7 +53,6 @@ RETURNS text
 LANGUAGE plpgsql
 IMMUTABLE
 SET search_path = public, extensions
-SET statement_timeout = '15s'
 AS $$
 DECLARE
   calc_hex text;
@@ -88,7 +67,7 @@ BEGIN
     RETURN 'mismatch';
   END IF;
   BEGIN
-    calc_hex := public._pwa_pbkdf2_sha256(p_password, p_salt_hex);
+    calc_hex := public._pwa_sha256_salted(p_password, p_salt_hex);
   EXCEPTION WHEN OTHERS THEN
     RETURN 'mismatch';
   END;
@@ -465,7 +444,7 @@ BEGIN
   END IF;
 
   v_salt := encode(gen_random_bytes(16), 'hex');
-  v_hash := public._pwa_pbkdf2_sha256(p_password, v_salt);
+  v_hash := public._pwa_sha256_salted(p_password, v_salt);
   v_user := jsonb_build_object(
     'id', 1,
     'username', v_uname,
@@ -641,6 +620,115 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.pwa_bootstrap_delta(
+  p_token text,
+  p_known_hash text DEFAULT '',
+  p_known_order_hashes jsonb DEFAULT '{}'::jsonb
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_payload jsonb := public._pwa_load_payload();
+  v_user jsonb := public._pwa_require_session(p_token, v_payload);
+  v_can_orders boolean := public._pwa_has_perm(v_user, 'orders_view') OR public._pwa_has_perm(v_user, 'stats') OR public._pwa_has_perm(v_user, 'alerts');
+  v_can_finance boolean := public._pwa_has_perm(v_user, 'finance_view');
+  v_can_wh boolean := public._pwa_has_perm(v_user, 'warehouse') OR public._pwa_has_perm(v_user, 'orders_edit') OR public._pwa_has_perm(v_user, 'alerts');
+  v_can_wh_mov boolean := public._pwa_has_perm(v_user, 'warehouse');
+  v_can_ps boolean := public._pwa_has_perm(v_user, 'production_stock') OR public._pwa_has_perm(v_user, 'stats');
+  v_server_hash text;
+  v_orders jsonb := '[]'::jsonb;
+  v_changed_orders jsonb := '[]'::jsonb;
+  v_present_ids jsonb := '[]'::jsonb;
+  v_order_hashes jsonb := '{}'::jsonb;
+  v_ps jsonb := '[]'::jsonb;
+  v_elem jsonb;
+  v_redacted jsonb;
+  v_oid text;
+  v_ohash text;
+  v_has_known_map boolean := p_known_order_hashes IS NOT NULL AND jsonb_typeof(p_known_order_hashes) = 'object' AND p_known_order_hashes <> '{}'::jsonb;
+BEGIN
+  v_server_hash := encode(digest(convert_to(
+    (v_payload || jsonb_build_object(
+      'userRole', COALESCE(v_user->>'role', ''),
+      'userPerms', public._pwa_sanitize_permissions(COALESCE(v_user->>'role', 'custom'), v_user->'permissions')
+    ))::text, 'UTF8'), 'sha256'), 'hex');
+
+  IF coalesce(p_known_hash, '') <> '' AND p_known_hash = v_server_hash THEN
+    RETURN jsonb_build_object(
+      'unchanged', true,
+      'serverHash', v_server_hash,
+      'lastSyncedAt', COALESCE(v_payload->>'lastUpdatedAt', '')
+    );
+  END IF;
+
+  IF v_can_orders THEN
+    FOR v_elem IN SELECT value FROM jsonb_array_elements(COALESCE(v_payload->'orders', '[]'::jsonb)) LOOP
+      v_redacted := public._pwa_redact_order(v_elem, v_can_finance);
+      v_oid := COALESCE(v_redacted->>'id', '');
+      v_ohash := encode(digest(convert_to(v_redacted::text, 'UTF8'), 'sha256'), 'hex');
+      IF v_oid <> '' THEN
+        v_present_ids := v_present_ids || to_jsonb(v_oid);
+        v_order_hashes := jsonb_set(v_order_hashes, ARRAY[v_oid], to_jsonb(v_ohash), true);
+      END IF;
+      IF v_has_known_map THEN
+        IF v_oid = '' OR COALESCE(p_known_order_hashes->>v_oid, '') <> v_ohash THEN
+          v_changed_orders := v_changed_orders || jsonb_build_array(v_redacted);
+        END IF;
+      ELSE
+        v_orders := v_orders || jsonb_build_array(v_redacted);
+      END IF;
+    END LOOP;
+  END IF;
+
+  IF v_can_ps THEN
+    SELECT COALESCE(jsonb_agg(elem), '[]'::jsonb)
+      INTO v_ps
+      FROM jsonb_array_elements(COALESCE(v_payload->'productionStock', '[]'::jsonb)) elem
+     WHERE COALESCE((elem->>'qty')::int, 0) > 0;
+  END IF;
+
+  IF v_has_known_map THEN
+    RETURN jsonb_build_object(
+      'unchanged', false,
+      'delta', true,
+      'serverHash', v_server_hash,
+      'orderServerHashes', v_order_hashes,
+      'changedOrders', v_changed_orders,
+      'presentOrderIds', v_present_ids,
+      'user', public._pwa_to_public_user(v_user),
+      'warehouseItems', CASE WHEN v_can_wh THEN COALESCE(v_payload->'warehouseItems', '[]'::jsonb) ELSE '[]'::jsonb END,
+      'warehouseMovements', CASE WHEN v_can_wh_mov THEN COALESCE(v_payload->'warehouseMovements', '[]'::jsonb) ELSE '[]'::jsonb END,
+      'bomRules', CASE WHEN v_can_wh THEN COALESCE(v_payload->'bomRules', '[]'::jsonb) ELSE '[]'::jsonb END,
+      'lists', COALESCE(v_payload->'lists', '{}'::jsonb),
+      'productionStock', v_ps,
+      'productionStockMovements', CASE WHEN v_can_ps THEN COALESCE(v_payload->'productionStockMovements', '[]'::jsonb) ELSE '[]'::jsonb END,
+      'storageBackend', 'supabase',
+      'lastSyncedAt', COALESCE(v_payload->>'lastUpdatedAt', '')
+    );
+  END IF;
+
+  RETURN jsonb_build_object(
+    'unchanged', false,
+    'delta', false,
+    'serverHash', v_server_hash,
+    'orderServerHashes', v_order_hashes,
+    'user', public._pwa_to_public_user(v_user),
+    'orders', v_orders,
+    'warehouseItems', CASE WHEN v_can_wh THEN COALESCE(v_payload->'warehouseItems', '[]'::jsonb) ELSE '[]'::jsonb END,
+    'warehouseMovements', CASE WHEN v_can_wh_mov THEN COALESCE(v_payload->'warehouseMovements', '[]'::jsonb) ELSE '[]'::jsonb END,
+    'bomRules', CASE WHEN v_can_wh THEN COALESCE(v_payload->'bomRules', '[]'::jsonb) ELSE '[]'::jsonb END,
+    'lists', COALESCE(v_payload->'lists', '{}'::jsonb),
+    'productionStock', v_ps,
+    'productionStockMovements', CASE WHEN v_can_ps THEN COALESCE(v_payload->'productionStockMovements', '[]'::jsonb) ELSE '[]'::jsonb END,
+    'storageBackend', 'supabase',
+    'lastSyncedAt', COALESCE(v_payload->>'lastUpdatedAt', '')
+  );
+END;
+$$;
+
 -- 10) Central Authenticated & Permission-Enforced Mutation RPC
 CREATE OR REPLACE FUNCTION public.pwa_mutate(p_token text, p_action text, p_body jsonb DEFAULT '{}'::jsonb)
 RETURNS jsonb
@@ -746,14 +834,6 @@ BEGIN
         RAISE EXCEPTION 'لا يمكن حذف وجبة الإنتاج هذه لأن جزءاً منها تم تسليمه للعميل في قائمة الاستلام.';
       END IF;
 
-      IF NOT v_allow_surplus AND (
-        (v_pd > v_req_d AND v_pd > v_prev_pd) OR
-        (v_pj > v_req_j AND v_pj > v_prev_pj) OR
-        (v_pk > v_req_k AND v_pk > v_prev_pk)
-      ) THEN
-        RAISE EXCEPTION 'الكمية المنتجة تتجاوز الكمية المطلوبة بالطلب — فعّل خيار الفائض إذا كان الزائد مقصوداً للإنتاج المخزني.';
-      END IF;
-
       FOR v_elem IN SELECT value FROM jsonb_array_elements(COALESCE(v_ord->'productionLogs', '[]'::jsonb)) LOOP
         IF COALESCE(v_elem->>'id', '') <> '' AND NOT ((v_elem->>'id') = ANY(v_kept_ids)) THEN
           v_tombs := jsonb_set(v_tombs, ARRAY['subLogs', v_elem->>'id'], to_jsonb(v_now_iso), true);
@@ -850,11 +930,11 @@ BEGIN
         v_dk := v_dk + v_kq;
       END LOOP;
 
-      IF v_dd > v_pd OR v_dj > v_pj OR v_dk > v_pk THEN
-        RAISE EXCEPTION 'لا يمكن تسليم كمية أكبر من الكمية المصنّعة في سجل الإنتاج.';
-      END IF;
       IF v_dd > v_req_d OR v_dj > v_req_j OR v_dk > v_req_k THEN
-        RAISE EXCEPTION 'لا يمكن تسليم كمية أكبر من الكمية المطلوبة في الطلب.';
+        RAISE EXCEPTION 'التسليم أكبر من الطلب';
+      END IF;
+      IF v_dd > v_pd OR v_dj > v_pj OR v_dk > v_pk THEN
+        RAISE EXCEPTION 'التسليم أكبر من التصنيع';
       END IF;
 
       FOR v_elem IN SELECT value FROM jsonb_array_elements(COALESCE(v_ord->'deliveryLogs', '[]'::jsonb)) LOOP
@@ -989,10 +1069,29 @@ BEGIN
     DECLARE
       v_cname text := trim(COALESCE(p_body->>'customerName', ''));
       v_ono text := trim(COALESCE(p_body->>'orderNumber', ''));
+      v_req_d int := GREATEST(0, COALESCE((p_body->>'doorsCount')::int, 0));
+      v_req_j int := GREATEST(0, COALESCE((p_body->>'jarjoobaCount')::int, 0));
+      v_req_k int := GREATEST(0, COALESCE((p_body->>'coversCount')::int, 0));
+      v_del_d int := GREATEST(0, COALESCE((p_body->>'deliveredDoors')::int, 0));
+      v_del_j int := GREATEST(0, COALESCE((p_body->>'deliveredJarjooba')::int, 0));
+      v_del_k int := GREATEST(0, COALESCE((p_body->>'deliveredCovers')::int, 0));
+      v_pd int := 0; v_pj int := 0; v_pk int := 0;
       v_dup boolean := false;
       v_max_no int := 400;
     BEGIN
       IF v_cname = '' THEN RAISE EXCEPTION 'يرجى إدخال اسم العميل.'; END IF;
+      SELECT
+        COALESCE(SUM(GREATEST(0, COALESCE((l->>'doorsQty')::int, 0))), 0),
+        COALESCE(SUM(GREATEST(0, COALESCE((l->>'jarjoobaQty')::int, 0))), 0),
+        COALESCE(SUM(GREATEST(0, COALESCE((l->>'coversQty')::int, 0))), 0)
+      INTO v_pd, v_pj, v_pk
+      FROM jsonb_array_elements(COALESCE(p_body->'productionLogs', '[]'::jsonb)) l;
+      IF v_del_d > v_req_d OR v_del_j > v_req_j OR v_del_k > v_req_k THEN
+        RAISE EXCEPTION 'التسليم أكبر من الطلب';
+      END IF;
+      IF v_del_d > v_pd OR v_del_j > v_pj OR v_del_k > v_pk THEN
+        RAISE EXCEPTION 'التسليم أكبر من التصنيع';
+      END IF;
       SELECT EXISTS (
         SELECT 1 FROM jsonb_array_elements(v_orders) o WHERE trim(COALESCE(o->>'orderNumber', '')) = v_ono
       ) INTO v_dup;
@@ -1069,6 +1168,9 @@ BEGIN
     END IF;
     DECLARE
       v_in jsonb := COALESCE(p_body->'order', '{}'::jsonb);
+      v_pd int := 0; v_pj int := 0; v_pk int := 0;
+      v_req_d int; v_req_j int; v_req_k int;
+      v_del_d int; v_del_j int; v_del_k int;
     BEGIN
       v_new_ord := v_ord || jsonb_build_object(
         'orderDate', COALESCE(v_in->>'orderDate', v_ord->>'orderDate'),
@@ -1102,6 +1204,24 @@ BEGIN
         'depositInput', CASE WHEN v_can_finance AND jsonb_array_length(COALESCE(v_ord->'paymentLogs', '[]'::jsonb)) = 0 AND (v_in ? 'depositInput') THEN GREATEST(0, (v_in->>'depositInput')::numeric) ELSE COALESCE((v_ord->>'depositInput')::numeric, 0) END,
         'updatedAt', v_now_iso
       );
+      v_req_d := GREATEST(0, COALESCE((v_new_ord->>'doorsCount')::int, 0));
+      v_req_j := GREATEST(0, COALESCE((v_new_ord->>'jarjoobaCount')::int, 0));
+      v_req_k := GREATEST(0, COALESCE((v_new_ord->>'coversCount')::int, 0));
+      v_del_d := GREATEST(0, COALESCE((v_new_ord->>'deliveredDoors')::int, 0));
+      v_del_j := GREATEST(0, COALESCE((v_new_ord->>'deliveredJarjooba')::int, 0));
+      v_del_k := GREATEST(0, COALESCE((v_new_ord->>'deliveredCovers')::int, 0));
+      SELECT
+        COALESCE(SUM(GREATEST(0, COALESCE((l->>'doorsQty')::int, 0))), 0),
+        COALESCE(SUM(GREATEST(0, COALESCE((l->>'jarjoobaQty')::int, 0))), 0),
+        COALESCE(SUM(GREATEST(0, COALESCE((l->>'coversQty')::int, 0))), 0)
+      INTO v_pd, v_pj, v_pk
+      FROM jsonb_array_elements(COALESCE(v_new_ord->'productionLogs', '[]'::jsonb)) l;
+      IF v_del_d > v_req_d OR v_del_j > v_req_j OR v_del_k > v_req_k THEN
+        RAISE EXCEPTION 'التسليم أكبر من الطلب';
+      END IF;
+      IF v_del_d > v_pd OR v_del_j > v_pj OR v_del_k > v_pk THEN
+        RAISE EXCEPTION 'التسليم أكبر من التصنيع';
+      END IF;
       v_orders := jsonb_set(v_orders, ARRAY[v_ord_idx::text], v_new_ord);
       v_payload := jsonb_set(v_payload, '{orders}', v_orders);
       PERFORM public._pwa_save_payload(v_payload);
@@ -1499,7 +1619,7 @@ BEGIN
       END IF;
       SELECT COALESCE(MAX((u->>'id')::bigint), 0) + 1 INTO v_next_id FROM jsonb_array_elements(v_users) u;
       v_salt := encode(gen_random_bytes(16), 'hex');
-      v_hash := public._pwa_pbkdf2_sha256(v_pw, v_salt);
+      v_hash := public._pwa_sha256_salted(v_pw, v_salt);
       v_created := jsonb_build_object(
         'id', v_next_id, 'username', v_un, 'fullName', v_fn, 'role', v_rl,
         'permissions', public._pwa_sanitize_permissions(v_rl, p_body->'permissions'),
@@ -1554,7 +1674,7 @@ BEGIN
       IF length(v_pw) > 0 THEN
         IF length(v_pw) < 4 THEN RAISE EXCEPTION 'كلمة المرور الجديدة يجب أن تكون 4 أحرف على الأقل.'; END IF;
         v_salt := encode(gen_random_bytes(16), 'hex');
-        v_hash := public._pwa_pbkdf2_sha256(v_pw, v_salt);
+        v_hash := public._pwa_sha256_salted(v_pw, v_salt);
         v_target := v_target || jsonb_build_object('passwordHash', v_hash, 'passwordSalt', v_salt);
       END IF;
       v_users := jsonb_set(v_users, ARRAY[v_uidx::text], v_target);
@@ -1617,4 +1737,5 @@ GRANT EXECUTE ON FUNCTION public.pwa_login(text, text) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.pwa_logout(text) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.pwa_me(text) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.pwa_bootstrap(text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.pwa_bootstrap_delta(text, text, jsonb) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.pwa_mutate(text, text, jsonb) TO anon, authenticated;

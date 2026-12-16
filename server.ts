@@ -503,23 +503,23 @@ function persistDb(markDirty = true): Promise<void> {
   return saveQueue;
 }
 
-/* -------------------- Security: Scrypt & PBKDF2-SHA256 + Signed Bearer Tokens -------------------- */
+/* -------------------- Security: Fast Salted SHA256 + Signed Bearer Tokens -------------------- */
 
 function hashPassword(password: string, saltHex?: string): { hashHex: string; saltHex: string } {
   const salt = saltHex || crypto.randomBytes(16).toString('hex');
   const saltBuf = Buffer.from(salt, 'hex');
-  const derived = crypto.pbkdf2Sync(password, saltBuf, 120000, 32, 'sha256');
-  return { hashHex: derived.toString('hex'), saltHex: salt };
+  const digest = crypto.createHash('sha256').update(saltBuf).update(password, 'utf8').digest('hex');
+  return { hashHex: digest, saltHex: salt };
 }
 
 function verifyPassword(password: string, expectedHashHex: string, saltHex: string): boolean {
   if (!password || !expectedHashHex || !saltHex) return false;
   try {
     const expected = Buffer.from(expectedHashHex, 'hex');
-    // Support Python Desktop PBKDF2-SHA256 (32 bytes / 64 hex chars) & Node scrypt (64 bytes / 128 hex chars)
+    // Fast SHA256(salt_bytes + password) (32 bytes / 64 hex chars)
     if (expected.length === 32) {
       const saltBuf = Buffer.from(saltHex, 'hex');
-      const derived = crypto.pbkdf2Sync(password, saltBuf, 120000, 32, 'sha256');
+      const derived = crypto.createHash('sha256').update(saltBuf).update(password, 'utf8').digest();
       return crypto.timingSafeEqual(derived, expected);
     }
     const derived = crypto.scryptSync(password, saltHex, 64);
@@ -1212,6 +1212,75 @@ async function startServer() {
     });
   });
 
+  app.post('/api/bootstrap/delta', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const canViewOrders = hasPerm(user, 'orders_view') || hasPerm(user, 'stats') || hasPerm(user, 'alerts');
+    const orders = canViewOrders ? db.orders.map((o) => redactOrderForUser(o, user)) : [];
+    const canWarehouse = hasPerm(user, 'warehouse') || hasPerm(user, 'orders_edit') || hasPerm(user, 'alerts');
+    const canProdStock = hasPerm(user, 'production_stock') || hasPerm(user, 'stats');
+
+    const snapshot = {
+      user: toPublicUser(user),
+      orders,
+      warehouseItems: canWarehouse ? db.warehouseItems : [],
+      warehouseMovements: hasPerm(user, 'warehouse') ? db.warehouseMovements : [],
+      bomRules: canWarehouse ? db.bomRules : [],
+      lists: db.lists,
+      productionStock: canProdStock ? db.productionStock.filter((s) => s.qty > 0) : [],
+      productionStockMovements: canProdStock ? db.productionStockMovements : [],
+    };
+    const serverHash = crypto.createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
+    const knownHash = String(req.body?.knownHash || '');
+    if (knownHash && knownHash === serverHash) {
+      res.json({ unchanged: true, serverHash, lastSyncedAt: db.lastUpdatedAt || '' });
+      return;
+    }
+
+    const knownOrderHashes =
+      req.body?.knownOrderHashes && typeof req.body.knownOrderHashes === 'object'
+        ? (req.body.knownOrderHashes as Record<string, string>)
+        : {};
+    const orderServerHashes: Record<string, string> = {};
+    const changedOrders: DoorOrder[] = [];
+    const presentOrderIds: string[] = [];
+    for (const o of orders) {
+      const oh = crypto.createHash('sha256').update(JSON.stringify(o)).digest('hex');
+      orderServerHashes[o.id] = oh;
+      presentOrderIds.push(o.id);
+      if (knownOrderHashes[o.id] !== oh) {
+        changedOrders.push(o);
+      }
+    }
+
+    if (Object.keys(knownOrderHashes).length > 0) {
+      res.json({
+        unchanged: false,
+        delta: true,
+        serverHash,
+        lastSyncedAt: db.lastUpdatedAt || '',
+        orderServerHashes,
+        changedOrders,
+        presentOrderIds,
+        user: snapshot.user,
+        warehouseItems: snapshot.warehouseItems,
+        warehouseMovements: snapshot.warehouseMovements,
+        bomRules: snapshot.bomRules,
+        lists: snapshot.lists,
+        productionStock: snapshot.productionStock,
+        productionStockMovements: snapshot.productionStockMovements,
+      });
+      return;
+    }
+
+    res.json({
+      unchanged: false,
+      serverHash,
+      orderServerHashes,
+      lastSyncedAt: db.lastUpdatedAt || '',
+      ...snapshot,
+    });
+  });
+
   /* -------------------- Orders CRUD & Workflow Routes -------------------- */
 
   app.post('/api/orders', requireAuth, requirePerm('orders_edit'), async (req: AuthenticatedRequest, res) => {
@@ -1220,6 +1289,21 @@ async function startServer() {
     const customerName = String(body.customerName || '').trim();
     if (!customerName) {
       res.status(400).json({ error: 'يرجى إدخال اسم العميل.' });
+      return;
+    }
+    const reqDoors = int0(body.doorsCount);
+    const reqJar = int0(body.jarjoobaCount);
+    const reqCov = int0(body.coversCount);
+    const inDelDoors = int0(body.deliveredDoors);
+    const inDelJar = int0(body.deliveredJarjooba);
+    const inDelCov = int0(body.deliveredCovers);
+    const inProd = getStrictProducedTotals({ productionLogs: Array.isArray(body.productionLogs) ? body.productionLogs : [] } as DoorOrder);
+    if (inDelDoors > reqDoors || inDelJar > reqJar || inDelCov > reqCov) {
+      res.status(400).json({ error: 'التسليم أكبر من الطلب' });
+      return;
+    }
+    if (inDelDoors > inProd.doors || inDelJar > inProd.jarjooba || inDelCov > inProd.covers) {
+      res.status(400).json({ error: 'التسليم أكبر من التصنيع' });
       return;
     }
     const rawNum = String(body.orderNumber || '').trim();
@@ -1357,6 +1441,23 @@ async function startServer() {
       updatedAt: nowIso(),
     };
 
+    const existingProd = getStrictProducedTotals(updated);
+    const delChecks = [
+      { label: 'الأبواب', del: int0(updated.deliveredDoors), req: int0(updated.doorsCount), prod: existingProd.doors },
+      { label: 'الجراجيب', del: int0(updated.deliveredJarjooba), req: int0(updated.jarjoobaCount), prod: existingProd.jarjooba },
+      { label: 'الكفرات', del: int0(updated.deliveredCovers), req: int0(updated.coversCount), prod: existingProd.covers },
+    ];
+    for (const c of delChecks) {
+      if (c.del > c.req) {
+        res.status(400).json({ error: `التسليم أكبر من الطلب (${c.label}: المسلم ${c.del} / المطلوب ${c.req})` });
+        return;
+      }
+      if (c.del > c.prod) {
+        res.status(400).json({ error: `التسليم أكبر من التصنيع (${c.label}: المسلم ${c.del} / المصنّع ${c.prod})` });
+        return;
+      }
+    }
+
     db.orders[idx] = updated;
     const whSync = syncOrderWarehouseDeduction(updated, db.warehouseItems, db.warehouseMovements, db.bomRules, existing.orderNumber);
     db.warehouseItems = whSync.nextItems;
@@ -1484,20 +1585,6 @@ async function startServer() {
       return;
     }
 
-    const prevProd = getStrictProducedTotals(existing);
-    const allowSurplus = Boolean(req.body?.allowSurplus);
-    if (
-      !allowSurplus &&
-      ((nextPd > int0(existing.doorsCount) && nextPd > prevProd.doors) ||
-        (nextPj > int0(existing.jarjoobaCount) && nextPj > prevProd.jarjooba) ||
-        (nextPk > int0(existing.coversCount) && nextPk > prevProd.covers))
-    ) {
-      res.status(400).json({
-        error: 'الكمية المنتجة تتجاوز الكمية المطلوبة بالطلب — فعّل خيار الفائض إذا كان الزائد مقصوداً للإنتاج المخزني.',
-      });
-      return;
-    }
-
     const keptIds = new Set(cleanLogs.map((l) => l.id));
     if (!db.tombstones) db.tombstones = emptyTombstones();
     for (const old of existingLogs) {
@@ -1557,18 +1644,18 @@ async function startServer() {
     const totJar = cleanLogs.reduce((s, l) => s + l.jarjoobaQty, 0);
     const totCov = cleanLogs.reduce((s, l) => s + l.coversQty, 0);
 
-    // Server-side validation against strict production logs & ordered limits
+    // Server-side validation against ordered limits & strict production logs
     const prod = getStrictProducedTotals(existing);
-    if (totDoors > prod.doors || totJar > prod.jarjooba || totCov > prod.covers) {
-      res.status(400).json({ error: 'لا يمكن تسليم كمية أكبر من الكمية المصنّعة في سجل الإنتاج.' });
-      return;
-    }
     if (
       totDoors > int0(existing.doorsCount) ||
       totJar > int0(existing.jarjoobaCount) ||
       totCov > int0(existing.coversCount)
     ) {
-      res.status(400).json({ error: 'لا يمكن تسليم كمية أكبر من الكمية المطلوبة في الطلب.' });
+      res.status(400).json({ error: 'التسليم أكبر من الطلب' });
+      return;
+    }
+    if (totDoors > prod.doors || totJar > prod.jarjooba || totCov > prod.covers) {
+      res.status(400).json({ error: 'التسليم أكبر من التصنيع' });
       return;
     }
 

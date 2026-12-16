@@ -34,6 +34,27 @@ export interface BootstrapResponse {
   lists: DropdownLists;
   productionStock: ProductionStockItem[];
   productionStockMovements: ProductionStockMovement[];
+  serverHash?: string;
+  orderServerHashes?: Record<string, string>;
+  lastSyncedAt?: string;
+}
+
+export interface BootstrapDeltaResponse {
+  unchanged: boolean;
+  delta?: boolean;
+  serverHash?: string;
+  lastSyncedAt?: string;
+  orderServerHashes?: Record<string, string>;
+  changedOrders?: DoorOrder[];
+  presentOrderIds?: string[];
+  user?: PublicUserAccount;
+  orders?: DoorOrder[];
+  warehouseItems?: WarehouseItem[];
+  warehouseMovements?: WarehouseMovement[];
+  bomRules?: BomRule[];
+  lists?: DropdownLists;
+  productionStock?: ProductionStockItem[];
+  productionStockMovements?: ProductionStockMovement[];
 }
 
 export interface UsersListResponse {
@@ -150,6 +171,15 @@ const httpApi = {
 
   getBootstrap: () => apiFetch<BootstrapResponse>('/api/bootstrap'),
 
+  getBootstrapDelta: (knownHash?: string, knownOrderHashes?: Record<string, string>) =>
+    apiFetch<BootstrapDeltaResponse>('/api/bootstrap/delta', {
+      method: 'POST',
+      body: JSON.stringify({
+        knownHash: knownHash || '',
+        knownOrderHashes: knownOrderHashes || {},
+      }),
+    }),
+
   getSyncStatus: () => apiFetch<SyncStatusInfo>('/api/sync/status'),
 
   createOrder: (order: DoorOrder) =>
@@ -163,7 +193,7 @@ const httpApi = {
       body: JSON.stringify(order),
     }),
 
-  updateOrder: (id: string, order: DoorOrder, expectedUpdatedAt?: string) =>
+  updateOrder: (id: string, order: Partial<DoorOrder>, expectedUpdatedAt?: string) =>
     apiFetch<{
       order: DoorOrder;
       warehouseItems: WarehouseItem[];
