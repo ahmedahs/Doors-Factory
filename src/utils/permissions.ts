@@ -22,9 +22,9 @@ export const PERMISSION_LABELS: { key: PermissionKey; label: string }[] = [
 
 export const ROLE_LABELS: Record<UserRole, string> = {
   admin: 'مدير عام (كامل الصلاحيات)',
-  warehouse: 'أمين مخزن',
-  delivery_prod: 'مسؤول التسليم والإنتاج',
-  custom: 'صلاحيات مخصصة',
+  warehouse: 'حساب مخصص (مخزن سابقاً)',
+  delivery_prod: 'حساب مخصص (تسليم وإنتاج سابقاً)',
+  custom: 'حساب مخصص (يحدده المدير)',
 };
 
 export const ROLE_PRESETS: Record<UserRole, UserPermissions> = {

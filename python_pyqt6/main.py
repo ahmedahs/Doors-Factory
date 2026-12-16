@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import hmac
 import json
@@ -124,9 +125,9 @@ ORDERS_SELECT_COLS = ",".join(DB_KEYS)
 
 ROLE_LABELS: dict[str, str] = {
     "admin": "مدير النظام (صلاحيات كاملة)",
-    "warehouse": "أمين مخزن",
-    "delivery_prod": "مسؤول التسليم والإنتاج",
-    "custom": "مستخدم بصلاحيات مخصصة",
+    "warehouse": "حساب مخصص (مخزن سابقاً)",
+    "delivery_prod": "حساب مخصص (تسليم وإنتاج سابقاً)",
+    "custom": "حساب مخصص (يحدده المدير)",
 }
 
 PERM_ITEMS: list[tuple[str, str]] = [
@@ -1119,7 +1120,10 @@ class LegacyDoorsDB:
         if ex:
             return False, "اسم المستخدم موجود مسبقاً."
         ph, ps = hash_password_pbkdf2(password)
-        perms = permissions if permissions is not None else default_perms_for_role(role)
+        role_norm = "admin" if str(role or "").strip() == "admin" else "custom"
+        perms = default_perms_for_role("admin") if role_norm == "admin" else (
+            permissions if isinstance(permissions, dict) else default_perms_for_role(str(role or "custom"))
+        )
         self.cur.execute(
             "INSERT INTO users (username, full_name, password_hash, password_salt, role, permissions_json, max_usage, usage_count, is_active, last_login, created_at, updated_at) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -1128,7 +1132,7 @@ class LegacyDoorsDB:
                 str(full_name or uname).strip(),
                 ph,
                 ps,
-                str(role or "custom"),
+                role_norm,
                 json.dumps(perms, ensure_ascii=False),
                 max(0, _to_int(max_usage)),
                 0,
@@ -1167,20 +1171,22 @@ class LegacyDoorsDB:
             ).fetchone()
             if dup:
                 return False, "اسم المستخدم الجديد مستخدم لحساب آخر بالفعل."
-        if str(row[2]) == "admin" and (not is_active or role != "admin"):
+        role_norm = "admin" if str(role or "").strip() == "admin" else "custom"
+        if str(row[2]) == "admin" and (not is_active or role_norm != "admin"):
             other_admins = self.cur.execute(
                 "SELECT COUNT(*) FROM users WHERE role='admin' AND is_active=1 AND id!=?", (user_id,)
             ).fetchone()
             if _to_int(other_admins[0] if other_admins else 0) == 0:
                 return False, "لا يمكن تعطيل أو تخفيض صلاحية المدير الوحيد الفعّال."
         now_ts = now_iso_utc()
+        final_perms = default_perms_for_role("admin") if role_norm == "admin" else dict(permissions or {})
         self.cur.execute(
             "UPDATE users SET username=?, full_name=?, role=?, permissions_json=?, max_usage=?, is_active=?, updated_at=? WHERE id=?",
             (
                 target_uname,
                 str(full_name or target_uname).strip(),
-                str(role or "custom"),
-                json.dumps(permissions, ensure_ascii=False),
+                role_norm,
+                json.dumps(final_perms, ensure_ascii=False),
                 max(0, _to_int(max_usage)),
                 1 if is_active else 0,
                 now_ts,
@@ -6505,8 +6511,8 @@ class UsersAdminDialog(QDialog):
         pw_row.addWidget(self.chk_show_pw)
 
         self.ed_role = QComboBox()
-        for r_k, r_lbl in ROLE_LABELS.items():
-            self.ed_role.addItem(r_lbl, r_k)
+        self.ed_role.addItem(ROLE_LABELS["custom"], "custom")
+        self.ed_role.addItem(ROLE_LABELS["admin"], "admin")
         self.ed_role.currentIndexChanged.connect(self._apply_role_preset)
         self.ed_max_usage = QSpinBox()
         self.ed_max_usage.setRange(0, 999999)
@@ -6519,16 +6525,27 @@ class UsersAdminDialog(QDialog):
         fg.addWidget(self.ed_fullname, 1, 1)
         fg.addWidget(QLabel("كلمة المرور:"), 2, 0)
         fg.addLayout(pw_row, 2, 1)
-        fg.addWidget(QLabel("الدور الوظيفي:"), 3, 0)
+        fg.addWidget(QLabel("نوع الحساب:"), 3, 0)
         fg.addWidget(self.ed_role, 3, 1)
         fg.addWidget(QLabel("حد مرات الاستخدام (0=لا محدود):"), 4, 0)
         fg.addWidget(self.ed_max_usage, 4, 1)
         fg.addWidget(self.chk_active, 5, 0, 1, 2)
         ef.addLayout(fg)
 
-        p_lbl = QLabel("الصلاحيات التفصيلية:")
+        p_hdr = QHBoxLayout()
+        p_lbl = QLabel("الصلاحيات التفصيلية (يحددها المدير):")
         p_lbl.setStyleSheet("font-weight:700; color:#0F172A;")
-        ef.addWidget(p_lbl)
+        p_hdr.addWidget(p_lbl)
+        p_hdr.addStretch(1)
+        self.btn_tpl_delivery = QPushButton("قالب تسليم وإنتاج")
+        self.btn_tpl_delivery.setStyleSheet("font-size:11.5px; padding:3px 8px;")
+        self.btn_tpl_delivery.clicked.connect(lambda: self._fill_template_preset("delivery_prod"))
+        self.btn_tpl_warehouse = QPushButton("قالب أمين مخزن")
+        self.btn_tpl_warehouse.setStyleSheet("font-size:11.5px; padding:3px 8px;")
+        self.btn_tpl_warehouse.clicked.connect(lambda: self._fill_template_preset("warehouse"))
+        p_hdr.addWidget(self.btn_tpl_delivery)
+        p_hdr.addWidget(self.btn_tpl_warehouse)
+        ef.addLayout(p_hdr)
 
         scroll_p = QScrollArea()
         scroll_p.setWidgetResizable(True)
@@ -6563,10 +6580,24 @@ class UsersAdminDialog(QDialog):
 
     def _apply_role_preset(self) -> None:
         role = str(self.ed_role.currentData() or "custom")
-        if role == "custom":
-            return
-        preset = default_perms_for_role(role)
+        is_adm = (role == "admin")
+        self.btn_tpl_delivery.setEnabled(not is_adm)
+        self.btn_tpl_warehouse.setEnabled(not is_adm)
+        if is_adm:
+            for pk, cb in self.perm_checks.items():
+                cb.setChecked(True)
+                cb.setEnabled(False)
+        else:
+            for pk, cb in self.perm_checks.items():
+                cb.setEnabled(True)
+
+    def _fill_template_preset(self, preset_name: str) -> None:
+        idx = self.ed_role.findData("custom")
+        if idx >= 0:
+            self.ed_role.setCurrentIndex(idx)
+        preset = default_perms_for_role(preset_name)
         for pk, cb in self.perm_checks.items():
+            cb.setEnabled(True)
             cb.setChecked(bool(preset.get(pk, False)))
 
     def _reload(self) -> None:
@@ -6583,7 +6614,7 @@ class UsersAdminDialog(QDialog):
                 u["id"],
                 u["username"],
                 u["full_name"],
-                ROLE_LABELS.get(u["role"], u["role"]),
+                ROLE_LABELS.get(u["role"], ROLE_LABELS["custom"]),
                 usage_str,
                 st_str,
                 u["last_login"] or "—",
@@ -6604,10 +6635,14 @@ class UsersAdminDialog(QDialog):
         self.chk_show_pw.setChecked(False)
         self.ed_max_usage.setValue(0)
         self.chk_active.setChecked(True)
-        idx = self.ed_role.findData("delivery_prod")
+        idx = self.ed_role.findData("custom")
         if idx >= 0:
             self.ed_role.setCurrentIndex(idx)
         self._apply_role_preset()
+        preset = default_perms_for_role("custom")
+        for pk, cb in self.perm_checks.items():
+            cb.setEnabled(True)
+            cb.setChecked(bool(preset.get(pk, False)))
 
     def _on_user_selected(self, row: int, _col: int) -> None:
         if not (0 <= row < len(self._users_cache)):
@@ -6621,14 +6656,22 @@ class UsersAdminDialog(QDialog):
         self.ed_password.clear()
         self.ed_max_usage.setValue(u["max_usage"])
         self.chk_active.setChecked(bool(u["is_active"]))
+        norm_role = "admin" if u["role"] == "admin" else "custom"
         self.ed_role.blockSignals(True)
-        idx = self.ed_role.findData(u["role"])
+        idx = self.ed_role.findData(norm_role)
         if idx >= 0:
             self.ed_role.setCurrentIndex(idx)
         self.ed_role.blockSignals(False)
-        perms = u["permissions"]
+        self.btn_tpl_delivery.setEnabled(norm_role != "admin")
+        self.btn_tpl_warehouse.setEnabled(norm_role != "admin")
+        perms = u["permissions"] or {}
         for pk, cb in self.perm_checks.items():
-            cb.setChecked(bool(perms.get(pk, False)))
+            if norm_role == "admin":
+                cb.setChecked(True)
+                cb.setEnabled(False)
+            else:
+                cb.setEnabled(True)
+                cb.setChecked(bool(perms.get(pk, False)))
 
     def _save_user(self) -> None:
         role = str(self.ed_role.currentData() or "custom")
@@ -6902,7 +6945,7 @@ def build_delta_payload(db: LegacyDoorsDB) -> dict:
             "fullName": str(fname or uname or ""),
             "passwordHash": str(ph or ""),
             "passwordSalt": str(ps or ""),
-            "role": str(role or "custom"),
+            "role": "admin" if str(role or "").strip() == "admin" else "custom",
             "permissions": perms,
             "maxUsage": _to_int(max_u),
             "usageCount": _to_int(u_cnt),
@@ -6910,6 +6953,7 @@ def build_delta_payload(db: LegacyDoorsDB) -> dict:
             "lastLogin": str(llogin or ""),
             "createdAt": str(cat or ""),
             "updatedAt": str(u_upd or ""),
+            "permissionsUpdatedAt": str(u_upd or ""),
         })
 
     return {
@@ -7130,7 +7174,7 @@ def apply_delta_response(db: LegacyDoorsDB, snap: dict) -> int:
             ex_u = db.cur.execute("SELECT id FROM users WHERE LOWER(username)=LOWER(?)", (uname,)).fetchone()
             ph = str(u.get("passwordHash") or "")
             ps = str(u.get("passwordSalt") or "")
-            u_upd = str(u.get("updatedAt") or now_iso_utc())
+            u_upd = str(u.get("permissionsUpdatedAt") or u.get("updatedAt") or now_iso_utc())
             if ex_u:
                 if ph and ps:
                     db.cur.execute(
@@ -7290,20 +7334,52 @@ def apply_delta_response(db: LegacyDoorsDB, snap: dict) -> int:
     return imported_cnt
 
 
-def _supabase_headers(token: str) -> dict[str, str]:
+def _supabase_headers(token: str, minimal: bool = False) -> dict[str, str]:
     return {
         "Content-Type": "application/json",
         "apikey": token,
         "Authorization": f"Bearer {token}",
-        "Prefer": "return=representation",
+        "Accept-Encoding": "gzip",
+        "Prefer": "return=minimal" if minimal else "return=representation",
     }
+
+
+def _supabase_read_resp(resp) -> bytes:
+    raw = resp.read()
+    if str(resp.headers.get("Content-Encoding", "") or "").lower().strip() == "gzip":
+        return gzip.decompress(raw)
+    return raw
+
+
+def _payload_hash(snap: dict) -> str:
+    try:
+        cleaned = {
+            k: v
+            for k, v in (snap or {}).items()
+            if k not in ("lastUpdatedAt", "hasCloudSyncSeed", "storageBackend")
+            and not str(k).startswith("_")
+        }
+        raw = json.dumps(cleaned, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    except Exception:
+        return ""
+
+
+def _supabase_get_meta(base: str, token: str) -> str:
+    url = f"{base}/rest/v1/app_store?id=eq.main&select=updated_at"
+    req = urllib.request.Request(url, headers=_supabase_headers(token, minimal=True), method="GET")
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        arr = json.loads(_supabase_read_resp(resp).decode("utf-8") or "[]")
+    if not arr:
+        return ""
+    return str((arr[0] or {}).get("updated_at") or "")
 
 
 def _supabase_get_snapshot(base: str, token: str) -> dict:
     url = f"{base}/rest/v1/app_store?id=eq.main&select=payload"
     req = urllib.request.Request(url, headers=_supabase_headers(token), method="GET")
     with urllib.request.urlopen(req, timeout=22) as resp:
-        arr = json.loads(resp.read().decode("utf-8") or "[]")
+        arr = json.loads(_supabase_read_resp(resp).decode("utf-8") or "[]")
     if not arr:
         return {}
     pay = (arr[0] or {}).get("payload") or {}
@@ -7315,42 +7391,54 @@ def _supabase_get_snapshot(base: str, token: str) -> dict:
     return pay if isinstance(pay, dict) else {}
 
 
-def _supabase_put_snapshot(base: str, token: str, snap: dict) -> bool:
+def _supabase_put_snapshot(base: str, token: str, snap: dict) -> str:
     import datetime as _dt
 
+    now_ts = _dt.datetime.now(_dt.timezone.utc).isoformat()
+    clean_snap = {k: v for k, v in (snap or {}).items() if not str(k).startswith("_")}
     body = json.dumps(
         {
             "id": "main",
-            "payload": snap,
-            "updated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+            "payload": clean_snap,
+            "updated_at": now_ts,
         },
         ensure_ascii=False,
     ).encode("utf-8")
-    url = f"{base}/rest/v1/app_store?id=eq.main"
-    req = urllib.request.Request(url, data=body, headers=_supabase_headers(token), method="PATCH")
+    # Single upsert round-trip requesting ONLY updated_at (~45 bytes instead of multi-MB echo)
+    url = f"{base}/rest/v1/app_store?on_conflict=id&select=updated_at"
+    hdrs = dict(
+        _supabase_headers(token, minimal=True),
+        **{"Prefer": "resolution=merge-duplicates,return=representation"},
+    )
     try:
+        req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
         with urllib.request.urlopen(req, timeout=22) as resp:
-            raw = resp.read().decode("utf-8") or "[]"
-            if raw not in ("[]", ""):
-                return True
+            raw = _supabase_read_resp(resp).decode("utf-8", errors="ignore") or "[]"
+        arr = json.loads(raw)
+        if isinstance(arr, list) and arr:
+            return str((arr[0] or {}).get("updated_at") or now_ts)
     except Exception:
         pass
-    url2 = f"{base}/rest/v1/app_store"
-    hdrs2 = dict(_supabase_headers(token), **{"Prefer": "resolution=merge-duplicates,return=representation"})
-    req2 = urllib.request.Request(url2, data=body, headers=hdrs2, method="POST")
+    url2 = f"{base}/rest/v1/app_store?id=eq.main"
+    req2 = urllib.request.Request(url2, data=body, headers=_supabase_headers(token, minimal=True), method="PATCH")
     with urllib.request.urlopen(req2, timeout=22) as resp:
         resp.read()
-    return True
+    return _supabase_get_meta(base, token) or now_ts
 
 
-def _merge_sublogs(a_list: list, b_list: list) -> list:
+def _merge_sublogs(a_list: list, b_list: list, sub_tombs: Optional[dict] = None) -> list:
+    tombs = sub_tombs or {}
     by_id: dict[str, dict] = {}
     for item in (a_list or []):
         if isinstance(item, dict) and item.get("id"):
-            by_id[str(item["id"])] = item
+            lid = str(item["id"])
+            if lid not in tombs:
+                by_id[lid] = item
     for item in (b_list or []):
         if isinstance(item, dict) and item.get("id"):
-            by_id.setdefault(str(item["id"]), item)
+            lid = str(item["id"])
+            if lid not in tombs:
+                by_id.setdefault(lid, item)
     return list(by_id.values())
 
 
@@ -7386,6 +7474,7 @@ def _merge_snapshots(local: dict, remote: dict) -> dict:
     def _ts(obj: dict) -> str:
         return str(obj.get("updatedAt") or obj.get("updated_at") or "")
 
+    sub_tombs = merged_tombs.get("subLogs") or {}
     order_tombs = merged_tombs.get("orders") or {}
     merged_orders: dict[str, dict] = {}
     for o in (remote.get("orders") or []):
@@ -7404,9 +7493,9 @@ def _merge_snapshots(local: dict, remote: dict) -> dict:
             rem_o = merged_orders[k]
             newer, older = (o, rem_o) if _ts(o) >= _ts(rem_o) else (rem_o, o)
             combined = dict(newer)
-            combined["productionLogs"] = _merge_sublogs(newer.get("productionLogs") or [], older.get("productionLogs") or [])
-            combined["deliveryLogs"] = _merge_sublogs(newer.get("deliveryLogs") or [], older.get("deliveryLogs") or [])
-            combined["paymentLogs"] = _merge_sublogs(newer.get("paymentLogs") or [], older.get("paymentLogs") or [])
+            combined["productionLogs"] = _merge_sublogs(newer.get("productionLogs") or [], older.get("productionLogs") or [], sub_tombs)
+            combined["deliveryLogs"] = _merge_sublogs(newer.get("deliveryLogs") or [], older.get("deliveryLogs") or [], sub_tombs)
+            combined["paymentLogs"] = _merge_sublogs(newer.get("paymentLogs") or [], older.get("paymentLogs") or [], sub_tombs)
             if combined["productionLogs"]:
                 combined["producedDoors"] = sum(_to_int(x.get("doorsQty")) for x in combined["productionLogs"])
                 combined["producedJarjooba"] = sum(_to_int(x.get("jarjoobaQty")) for x in combined["productionLogs"])
@@ -7518,7 +7607,11 @@ def _merge_snapshots(local: dict, remote: dict) -> dict:
         out["lists"] = local["lists"]
         out["listsUpdatedAt"] = loc_lists_ts
 
-    # 8. Merge users cleanly (newer updatedAt wins, preserve passwordHash/max usageCount)
+    # 8. Merge users cleanly (permissionsUpdatedAt/updatedAt wins, preserve passwordHash/max usageCount & tombstones)
+    def _u_perm_ts(obj: dict) -> str:
+        return str(obj.get("permissionsUpdatedAt") or obj.get("updatedAt") or "")
+
+    user_tombs = merged_tombs.get("users") or {}
     user_map: dict[str, dict] = {}
     for u in (remote.get("users") or []):
         if isinstance(u, dict) and u.get("username"):
@@ -7531,15 +7624,23 @@ def _merge_snapshots(local: dict, remote: dict) -> dict:
             user_map[uk] = dict(u)
         else:
             ru = user_map[uk]
-            newer_u, older_u = (u, ru) if _ts(u) >= _ts(ru) else (ru, u)
+            newer_u, older_u = (u, ru) if _u_perm_ts(u) >= _u_perm_ts(ru) else (ru, u)
             merged_u = dict(newer_u)
             if not merged_u.get("passwordHash") and older_u.get("passwordHash"):
                 merged_u["passwordHash"] = older_u["passwordHash"]
             if not merged_u.get("passwordSalt") and older_u.get("passwordSalt"):
                 merged_u["passwordSalt"] = older_u["passwordSalt"]
             merged_u["usageCount"] = max(_to_int(newer_u.get("usageCount")), _to_int(older_u.get("usageCount")))
+            merged_u["lastLogin"] = max(str(newer_u.get("lastLogin") or ""), str(older_u.get("lastLogin") or ""))
+            perm_ts = max(_u_perm_ts(newer_u), _u_perm_ts(older_u))
+            if perm_ts:
+                merged_u["permissionsUpdatedAt"] = perm_ts
+            merged_u["role"] = "admin" if str(merged_u.get("role") or "").strip() == "admin" else "custom"
             user_map[uk] = merged_u
-    out["users"] = list(user_map.values())
+    out["users"] = [
+        mu for uk, mu in user_map.items()
+        if not (uk in user_tombs and user_tombs[uk] > _u_perm_ts(mu))
+    ]
 
     if local.get("machineLimit") is not None and (not remote.get("machineLimit") or loc_lists_ts >= rem_lists_ts):
         out["machineLimit"] = local["machineLimit"]
@@ -7552,20 +7653,69 @@ class CloudAutoSyncWorker(QThread):
 
     sync_finished = pyqtSignal(bool, dict, str)
 
-    def __init__(self, base_url: str, token: str, payload: dict, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        payload: dict,
+        parent: Optional[QWidget] = None,
+        last_remote_ts: str = "",
+        last_local_hash: str = "",
+    ) -> None:
         super().__init__(parent)
         self.base_url = str(base_url or "").strip().rstrip("/")
         self.token = str(token or "").strip()
         self.payload = payload
+        self.last_remote_ts = str(last_remote_ts or "").strip()
+        self.last_local_hash = str(last_local_hash or "").strip()
 
     def run(self) -> None:
         try:
             base = self.base_url
             if "supabase.co" in base:
+                remote_ts = _supabase_get_meta(base, self.token)
+                local_hash = _payload_hash(self.payload or {})
+                # Case A: Neither Supabase nor local SQLite changed -> skip payload download & upload completely
+                if remote_ts and self.last_remote_ts and remote_ts == self.last_remote_ts and local_hash and local_hash == self.last_local_hash:
+                    self.sync_finished.emit(
+                        True,
+                        {
+                            "_noChange": True,
+                            "_remoteTs": remote_ts,
+                            "_localHash": local_hash,
+                            "storageBackend": "supabase",
+                        },
+                        "",
+                    )
+                    return
+                # Case B: Only local desktop changed since last sync -> push directly without re-downloading payload
+                if remote_ts and self.last_remote_ts and remote_ts == self.last_remote_ts and local_hash != self.last_local_hash:
+                    new_ts = _supabase_put_snapshot(base, self.token, self.payload or {})
+                    self.sync_finished.emit(
+                        True,
+                        {
+                            "_pushedOnly": True,
+                            "_remoteTs": new_ts,
+                            "_localHash": local_hash,
+                            "storageBackend": "supabase",
+                        },
+                        "",
+                    )
+                    return
+                # Case C: Remote changed or first sync -> pull once, merge, push only if remote lacks local changes
                 remote = _supabase_get_snapshot(base, self.token)
+                rem_hash = _payload_hash(remote)
                 merged = _merge_snapshots(self.payload or {}, remote)
-                _supabase_put_snapshot(base, self.token, merged)
-                self.sync_finished.emit(True, merged, "")
+                merged_hash = _payload_hash(merged)
+                if not remote_ts or merged_hash != rem_hash:
+                    new_ts = _supabase_put_snapshot(base, self.token, merged)
+                else:
+                    new_ts = remote_ts
+                res_out = dict(merged)
+                res_out["_remoteTs"] = new_ts
+                res_out["_remoteChanged"] = (merged_hash != local_hash)
+                res_out["_mergedHash"] = merged_hash
+                self.sync_finished.emit(True, res_out, "")
                 return
             url = f"{base}/api/sync/delta"
             data_bytes = json.dumps(self.payload, ensure_ascii=False).encode("utf-8")
@@ -7735,6 +7885,8 @@ class CloudSyncDialog(QDialog):
             payload = build_delta_payload(self.db)
             res = self._api_request("/api/sync/delta", "POST", payload, token=token)
             cnt = apply_delta_response(self.db, res)
+            self.db.set_setting("cloud_sync_last_hash", "")
+            self.db.set_setting("cloud_sync_remote_ts", "")
             self.did_pull = True
             backend = "Supabase المجاني" if res.get("storageBackend") == "supabase" else "سيرفر السحابة"
             self.lbl_status.setText(f"✅ تمت المزامنة الذكية بنجاح ({cnt} طلب) عبر {backend}.")
@@ -7754,6 +7906,8 @@ class CloudSyncDialog(QDialog):
             token = self._ensure_token()
             snap = build_delta_payload(self.db)
             res = self._api_request("/api/sync/import", "POST", snap, token=token)
+            self.db.set_setting("cloud_sync_last_hash", "")
+            self.db.set_setting("cloud_sync_remote_ts", "")
             backend = "Supabase" if res.get("storageBackend") == "supabase" else "السيرفر"
             self.lbl_status.setText(
                 f"✅ تم رفع {res.get('ordersCount', len(snap['orders']))} طلب و {len(snap['productionStock'])} صنف مخزني إلى {backend} بنجاح."
@@ -7772,6 +7926,8 @@ class CloudSyncDialog(QDialog):
             token = self._ensure_token()
             snap = self._api_request("/api/sync/export", "GET", token=token)
             imported_cnt = apply_delta_response(self.db, snap)
+            self.db.set_setting("cloud_sync_last_hash", "")
+            self.db.set_setting("cloud_sync_remote_ts", "")
             self.did_pull = True
             self.lbl_status.setText(f"✅ تم جلب وتحديث {imported_cnt} طلب من الموبايل/السيرفر بنجاح.")
             self.lbl_status.setStyleSheet(
@@ -7877,7 +8033,16 @@ class MainWindow(QMainWindow):
         except Exception:
             self._update_sync_badge("offline", "أوفلاين ⏸")
             return
-        self._sync_worker = CloudAutoSyncWorker(url, tok, payload, self)
+        last_remote_ts = self.db.get_setting("cloud_sync_remote_ts", "")
+        last_local_hash = self.db.get_setting("cloud_sync_last_hash", "")
+        self._sync_worker = CloudAutoSyncWorker(
+            url,
+            tok,
+            payload,
+            self,
+            last_remote_ts=last_remote_ts,
+            last_local_hash=last_local_hash,
+        )
         self._sync_worker.sync_finished.connect(
             lambda ok, body, err: self._on_delta_sync_done(ok, body, err, silent)
         )
@@ -7886,9 +8051,23 @@ class MainWindow(QMainWindow):
     def _on_delta_sync_done(self, ok: bool, body: dict, err: str, silent: bool) -> None:
         if ok:
             try:
-                apply_delta_response(self.db, body)
-                self.refresh()
-                self.refresh_warehouse_badge()
+                rem_ts = str(body.get("_remoteTs") or "")
+                if rem_ts:
+                    self.db.set_setting("cloud_sync_remote_ts", rem_ts)
+                if body.get("_noChange"):
+                    if body.get("_localHash"):
+                        self.db.set_setting("cloud_sync_last_hash", str(body.get("_localHash")))
+                elif body.get("_pushedOnly"):
+                    if body.get("_localHash"):
+                        self.db.set_setting("cloud_sync_last_hash", str(body.get("_localHash")))
+                elif body.get("_remoteChanged", True):
+                    apply_delta_response(self.db, body)
+                    self.db.set_setting("cloud_sync_last_hash", _payload_hash(build_delta_payload(self.db)))
+                    self.refresh()
+                    self.refresh_warehouse_badge()
+                else:
+                    if body.get("_mergedHash"):
+                        self.db.set_setting("cloud_sync_last_hash", str(body.get("_mergedHash")))
                 backend_lbl = "Supabase ✅" if body.get("storageBackend") == "supabase" else "أونلاين ✅"
                 self._update_sync_badge("online", backend_lbl)
                 if not silent:

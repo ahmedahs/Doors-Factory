@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS public.pwa_sessions (
   expires_at timestamptz NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE INDEX IF NOT EXISTS idx_pwa_sessions_expires ON public.pwa_sessions(expires_at);
 
 -- 3) Lock down tables completely from direct browser anon REST access (RLS + REVOKE)
 --    Desktop Manager uses sb_secret_ (service_role) which bypasses RLS automatically.
@@ -124,8 +125,10 @@ BEGIN
       'lists', true, 'print_client', true, 'print_prod', true,
       'export_excel', true, 'users_admin', true
     );
-  ELSIF v_role = 'warehouse' THEN
-    RETURN jsonb_build_object(
+  END IF;
+
+  IF v_role = 'warehouse' THEN
+    v_base := jsonb_build_object(
       'orders_view', false, 'orders_edit', false, 'orders_delete', false,
       'finance_view', false, 'payments', false, 'production', false,
       'delivery', false, 'siraj', false, 'warehouse', true,
@@ -134,7 +137,7 @@ BEGIN
       'export_excel', false, 'users_admin', false
     );
   ELSIF v_role = 'delivery_prod' THEN
-    RETURN jsonb_build_object(
+    v_base := jsonb_build_object(
       'orders_view', true, 'orders_edit', false, 'orders_delete', false,
       'finance_view', false, 'payments', false, 'production', true,
       'delivery', true, 'siraj', true, 'warehouse', false,
@@ -151,16 +154,17 @@ BEGIN
       'lists', false, 'print_client', false, 'print_prod', false,
       'export_excel', false, 'users_admin', false
     );
-    IF p_input IS NOT NULL AND jsonb_typeof(p_input) = 'object' THEN
-      FOREACH k IN ARRAY v_keys LOOP
-        IF p_input ? k THEN
-          v_base := jsonb_set(v_base, ARRAY[k], to_jsonb(COALESCE((p_input->>k)::boolean, false)), true);
-        END IF;
-      END LOOP;
-    END IF;
-    v_base := jsonb_set(v_base, ARRAY['users_admin'], 'false'::jsonb, true);
-    RETURN v_base;
   END IF;
+
+  -- Manager controls every checkbox freely for all non-admin accounts
+  IF p_input IS NOT NULL AND jsonb_typeof(p_input) = 'object' THEN
+    FOREACH k IN ARRAY v_keys LOOP
+      IF p_input ? k THEN
+        v_base := jsonb_set(v_base, ARRAY[k], to_jsonb(COALESCE((p_input->>k)::boolean, false)), true);
+      END IF;
+    END LOOP;
+  END IF;
+  RETURN v_base;
 END;
 $$;
 
@@ -546,10 +550,10 @@ BEGIN
     RAISE EXCEPTION 'انتهى عدد مرات الاستخدام المسموح لهذا الحساب (%/%).', v_use_c, v_max_u;
   END IF;
 
+  -- Do NOT bump updatedAt/permissionsUpdatedAt on login so employee logins never override manager permission edits
   v_user := v_user || jsonb_build_object(
     'usageCount', v_use_c + 1,
-    'lastLogin', v_now_str,
-    'updatedAt', v_now_iso
+    'lastLogin', v_now_str
   );
   v_users := jsonb_set(v_users, ARRAY[v_idx::text], v_user);
   v_payload := jsonb_set(v_payload, '{users}', v_users);
@@ -1400,7 +1404,7 @@ BEGIN
       v_un text := trim(COALESCE(p_body->>'username', ''));
       v_pw text := COALESCE(p_body->>'password', '');
       v_fn text := COALESCE(NULLIF(trim(COALESCE(p_body->>'fullName', '')), ''), v_un);
-      v_rl text := CASE WHEN (p_body->>'role') IN ('admin', 'warehouse', 'delivery_prod') THEN (p_body->>'role') ELSE 'custom' END;
+      v_rl text := CASE WHEN (p_body->>'role') = 'admin' THEN 'admin' ELSE 'custom' END;
       v_mu int := GREATEST(0, COALESCE((p_body->>'maxUsage')::int, 0));
       v_act boolean := COALESCE((p_body->>'isActive')::boolean, true);
       v_salt text; v_hash text; v_next_id bigint; v_created jsonb;
@@ -1422,6 +1426,7 @@ BEGIN
         'permissions', public._pwa_sanitize_permissions(v_rl, p_body->'permissions'),
         'maxUsage', v_mu, 'usageCount', 0, 'isActive', v_act,
         'lastLogin', '', 'createdAt', v_now_str, 'updatedAt', v_now_iso,
+        'permissionsUpdatedAt', v_now_iso,
         'passwordHash', v_hash, 'passwordSalt', v_salt
       );
       v_tombs := v_tombs #- ARRAY['users', lower(v_un)];
@@ -1436,7 +1441,7 @@ BEGIN
     DECLARE
       v_uid bigint := (p_body->>'id')::bigint;
       v_uidx int := -1; v_target jsonb := NULL;
-      v_rl text := CASE WHEN (p_body->>'role') IN ('admin', 'warehouse', 'delivery_prod') THEN (p_body->>'role') ELSE 'custom' END;
+      v_rl text := CASE WHEN (p_body->>'role') = 'admin' THEN 'admin' ELSE 'custom' END;
       v_act boolean := COALESCE((p_body->>'isActive')::boolean, true);
       v_next_un text; v_pw text := COALESCE(p_body->>'password', '');
       v_salt text; v_hash text;
@@ -1464,7 +1469,8 @@ BEGIN
         'permissions', public._pwa_sanitize_permissions(v_rl, p_body->'permissions'),
         'maxUsage', CASE WHEN p_body ? 'maxUsage' THEN GREATEST(0, (p_body->>'maxUsage')::int) ELSE COALESCE((v_target->>'maxUsage')::int, 0) END,
         'isActive', v_act,
-        'updatedAt', v_now_iso
+        'updatedAt', v_now_iso,
+        'permissionsUpdatedAt', v_now_iso
       );
       IF length(v_pw) > 0 THEN
         IF length(v_pw) < 4 THEN RAISE EXCEPTION 'كلمة المرور الجديدة يجب أن تكون 4 أحرف على الأقل.'; END IF;
@@ -1488,7 +1494,7 @@ BEGIN
         IF ((v_users->i->>'id')::bigint) = v_uid THEN v_target := v_users->i; v_uidx := i; EXIT; END IF;
       END LOOP;
       IF v_target IS NULL THEN RAISE EXCEPTION 'الحساب غير موجود.'; END IF;
-      v_target := v_target || jsonb_build_object('usageCount', 0, 'updatedAt', v_now_iso);
+      v_target := v_target || jsonb_build_object('usageCount', 0, 'updatedAt', v_now_iso, 'permissionsUpdatedAt', v_now_iso);
       v_users := jsonb_set(v_users, ARRAY[v_uidx::text], v_target);
       v_payload := jsonb_set(v_payload, '{users}', v_users);
       PERFORM public._pwa_save_payload(v_payload);

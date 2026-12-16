@@ -33,6 +33,7 @@ dotenv.config();
 interface StoredUserAccount extends PublicUserAccount {
   passwordHash: string;
   passwordSalt: string;
+  permissionsUpdatedAt?: string;
 }
 
 interface SyncTombstones {
@@ -574,14 +575,13 @@ function sanitizePermissions(role: UserRole, input?: Partial<UserPermissions>): 
     return { ...ROLE_PRESETS.admin };
   }
   const base = { ...(ROLE_PRESETS[role] || ROLE_PRESETS.custom) };
-  if (role === 'custom' && input && typeof input === 'object') {
+  if (input && typeof input === 'object') {
     for (const k of ALL_PERM_KEYS) {
       if (k in input) {
         base[k] = Boolean(input[k]);
       }
     }
   }
-  base.users_admin = false;
   return base;
 }
 
@@ -1962,10 +1962,7 @@ async function startServer() {
     const username = String(req.body?.username || '').trim();
     const password = String(req.body?.password || '');
     const fullName = String(req.body?.fullName || '').trim();
-    const role: UserRole =
-      req.body?.role === 'admin' || req.body?.role === 'warehouse' || req.body?.role === 'delivery_prod'
-        ? req.body.role
-        : 'custom';
+    const role: UserRole = req.body?.role === 'admin' ? 'admin' : 'custom';
     const maxUsage = int0(req.body?.maxUsage);
     const isActive = req.body?.isActive !== false;
 
@@ -1980,6 +1977,7 @@ async function startServer() {
     const { hashHex, saltHex } = hashPassword(password);
     const nextId = db.users.length > 0 ? Math.max(...db.users.map((u) => u.id)) + 1 : 1;
     const nowStr = new Date().toISOString().slice(0, 16).replace('T', ' ');
+    const stamp = nowIso();
     const created: StoredUserAccount = {
       id: nextId,
       username,
@@ -1991,7 +1989,8 @@ async function startServer() {
       isActive,
       lastLogin: '',
       createdAt: nowStr,
-      updatedAt: nowIso(),
+      updatedAt: stamp,
+      permissionsUpdatedAt: stamp,
       passwordHash: hashHex,
       passwordSalt: saltHex,
     };
@@ -2010,10 +2009,7 @@ async function startServer() {
       res.status(404).json({ error: 'الحساب غير موجود.' });
       return;
     }
-    const role: UserRole =
-      req.body?.role === 'admin' || req.body?.role === 'warehouse' || req.body?.role === 'delivery_prod'
-        ? req.body.role
-        : 'custom';
+    const role: UserRole = req.body?.role === 'admin' ? 'admin' : 'custom';
     const isActive = req.body?.isActive !== false;
     if (req.authUser?.id === id && (!isActive || role !== 'admin')) {
       res.status(400).json({ error: 'لا يمكنك تعطيل أو خفض صلاحية حسابك الحالي.' });
@@ -2041,7 +2037,9 @@ async function startServer() {
     user.permissions = sanitizePermissions(role, req.body?.permissions);
     user.maxUsage = req.body?.maxUsage !== undefined ? int0(req.body.maxUsage) : user.maxUsage;
     user.isActive = isActive;
-    user.updatedAt = nowIso();
+    const stamp = nowIso();
+    user.updatedAt = stamp;
+    user.permissionsUpdatedAt = stamp;
     const newPassword = String(req.body?.password || '');
     if (newPassword.length > 0) {
       if (newPassword.length < 4) {
@@ -2380,7 +2378,9 @@ async function startServer() {
           updatedAt: cU.updatedAt || nowIso(),
         });
       } else if (sU && cU) {
-        const cWins = (cU.updatedAt || '') > (sU.updatedAt || '');
+        const sPermTs = sU.permissionsUpdatedAt || sU.updatedAt || '';
+        const cPermTs = cU.permissionsUpdatedAt || cU.updatedAt || '';
+        const cWins = cPermTs > sPermTs;
         const win = cWins ? cU : sU;
         mergedUsers.push({
           ...win,
@@ -2391,6 +2391,7 @@ async function startServer() {
           usageCount: Math.max(int0(sU.usageCount), int0(cU.usageCount)),
           lastLogin: tsMax(sU.lastLogin, cU.lastLogin),
           updatedAt: tsMax(sU.updatedAt, cU.updatedAt) || nowIso(),
+          permissionsUpdatedAt: tsMax(sPermTs, cPermTs) || nowIso(),
         });
       }
     }

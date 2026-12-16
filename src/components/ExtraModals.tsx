@@ -572,7 +572,7 @@ export const UsersAdminModal: React.FC<UsersAdminModalProps> = ({
   const [fullName, setFullName] = useState('');
   const [password, setPassword] = useState('');
   const [showPass, setShowPass] = useState(false);
-  const [role, setRole] = useState<UserRole>('delivery_prod');
+  const [role, setRole] = useState<UserRole>('custom');
   const [permissions, setPermissions] = useState<UserPermissions>({ ...ROLE_PRESETS.delivery_prod });
   const [maxUsage, setMaxUsage] = useState('0');
   const [isActive, setIsActive] = useState(true);
@@ -603,8 +603,8 @@ export const UsersAdminModal: React.FC<UsersAdminModalProps> = ({
     setFullName('');
     setPassword('');
     setShowPass(false);
-    setRole('delivery_prod');
-    setPermissions({ ...ROLE_PRESETS.delivery_prod });
+    setRole('custom');
+    setPermissions({ ...ROLE_PRESETS.custom });
     setMaxUsage('0');
     setIsActive(true);
     setShowForm(true);
@@ -617,16 +617,27 @@ export const UsersAdminModal: React.FC<UsersAdminModalProps> = ({
     setFullName(u.fullName);
     setPassword('');
     setShowPass(false);
-    setRole(u.role);
-    setPermissions({ ...u.permissions });
+    const normalizedRole: UserRole = u.role === 'admin' ? 'admin' : 'custom';
+    setRole(normalizedRole);
+    setPermissions(
+      normalizedRole === 'admin' ? { ...ROLE_PRESETS.admin } : { ...u.permissions }
+    );
     setMaxUsage(String(u.maxUsage));
     setIsActive(u.isActive);
     setShowForm(true);
   };
 
   const handleRoleChange = (nextRole: UserRole) => {
-    setRole(nextRole);
-    setPermissions({ ...ROLE_PRESETS[nextRole] });
+    const normalized: UserRole = nextRole === 'admin' ? 'admin' : 'custom';
+    setRole(normalized);
+    if (normalized === 'admin') {
+      setPermissions({ ...ROLE_PRESETS.admin });
+    }
+  };
+
+  const applyTemplatePreset = (presetKey: 'warehouse' | 'delivery_prod') => {
+    setRole('custom');
+    setPermissions({ ...ROLE_PRESETS[presetKey] });
   };
 
   const handleSaveLimit = async () => {
@@ -867,16 +878,14 @@ export const UsersAdminModal: React.FC<UsersAdminModalProps> = ({
                   </div>
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">الدور</label>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">نوع الحساب</label>
                   <select
-                    value={role}
+                    value={role === 'admin' ? 'admin' : 'custom'}
                     onChange={(e) => handleRoleChange(e.target.value as UserRole)}
                     className="w-full h-11 px-2.5 text-xs bg-white border border-slate-300 rounded-lg font-semibold focus:outline-none focus:border-teal-600"
                   >
-                    <option value="admin">{ROLE_LABELS.admin}</option>
-                    <option value="warehouse">{ROLE_LABELS.warehouse}</option>
-                    <option value="delivery_prod">{ROLE_LABELS.delivery_prod}</option>
                     <option value="custom">{ROLE_LABELS.custom}</option>
+                    <option value="admin">{ROLE_LABELS.admin}</option>
                   </select>
                 </div>
                 <div>
@@ -894,8 +903,28 @@ export const UsersAdminModal: React.FC<UsersAdminModalProps> = ({
               </div>
 
               <div>
-                <div className="text-xs font-bold text-slate-700 mb-2">
-                  الصلاحيات {role === 'admin' ? '(حساب المدير يملك كافة الصلاحيات تلقائياً)' : ''}:
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <div className="text-xs font-bold text-slate-700">
+                    الصلاحيات {role === 'admin' ? '(حساب المدير يملك كافة الصلاحيات تلقائياً)' : '(يحددها المدير بحرية)'}:
+                  </div>
+                  {role !== 'admin' && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => applyTemplatePreset('delivery_prod')}
+                        className="px-2.5 py-1 text-[11px] font-semibold bg-white border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-100 cursor-pointer"
+                      >
+                        تعبئة سريعة: تسليم وإنتاج
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyTemplatePreset('warehouse')}
+                        className="px-2.5 py-1 text-[11px] font-semibold bg-white border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-100 cursor-pointer"
+                      >
+                        تعبئة سريعة: أمين مخزن
+                      </button>
+                    </div>
+                  )}
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                   {PERMISSION_LABELS.map((p) => (
