@@ -20,6 +20,8 @@ import {
   CloudUpload,
   Warehouse,
   BarChart3,
+  Plus,
+  ArrowRight,
 } from 'lucide-react';
 import {
   BomDoorType,
@@ -142,6 +144,7 @@ export default function App() {
     showJarjooba: true,
     showCovers: true,
     statusFilter: 'all',
+    sortBy: 'newest',
   });
 
   const [showStatsModal, setShowStatsModal] = useState(false);
@@ -161,6 +164,7 @@ export default function App() {
   const [productionModalOrder, setProductionModalOrder] = useState<DoorOrder | null>(null);
   const [sirajModalOrder, setSirajModalOrder] = useState<DoorOrder | null>(null);
   const [printMode, setPrintMode] = useState<PrintMode>(null);
+  const [printModalOrder, setPrintModalOrder] = useState<DoorOrder | null>(null);
 
   const csvImportRef = useRef<HTMLInputElement>(null);
   const flushingRef = useRef(false);
@@ -233,7 +237,11 @@ export default function App() {
         await api.createOrder(p as unknown as DoorOrder);
         break;
       case 'updateOrder':
-        await api.updateOrder(String(p.id), p.order as DoorOrder);
+        await api.updateOrder(
+          String(p.id),
+          p.order as DoorOrder,
+          typeof p.expectedUpdatedAt === 'string' ? p.expectedUpdatedAt : undefined
+        );
         break;
       case 'deleteOrder':
         await api.deleteOrder(String(p.id));
@@ -580,6 +588,7 @@ export default function App() {
   const handleUpdate = async () => {
     if (!canOrdersEdit || !selectedOrderId) return;
     if (!validateForm()) return;
+    const expectedUpdatedAt = formOrder.updatedAt;
     const offlineUpdated: DoorOrder = {
       ...formOrder,
       id: selectedOrderId,
@@ -587,7 +596,7 @@ export default function App() {
     };
     try {
       if (!isOnline) throw new TypeError('offline');
-      const res = await api.updateOrder(selectedOrderId, formOrder);
+      const res = await api.updateOrder(selectedOrderId, formOrder, expectedUpdatedAt);
       const nextOrders = orders.map((o) => (o.id === selectedOrderId ? res.order : o));
       setOrders(nextOrders);
       setFormOrder(res.order);
@@ -615,7 +624,7 @@ export default function App() {
         await queueOffline(
           'updateOrder',
           `تعديل #${offlineUpdated.orderNumber}`,
-          { id: selectedOrderId, order: offlineUpdated },
+          { id: selectedOrderId, order: offlineUpdated, expectedUpdatedAt },
           nextOrders
         );
         return;
@@ -818,9 +827,10 @@ export default function App() {
     producedDoors: number,
     producedJarjooba: number,
     producedCovers: number,
-    productionLogs: ProductionLog[]
+    productionLogs: ProductionLog[],
+    allowSurplus = false
   ) => {
-    const payload = { producedDoors, producedJarjooba, producedCovers, productionLogs };
+    const payload = { producedDoors, producedJarjooba, producedCovers, productionLogs, allowSurplus };
     try {
       if (!isOnline) throw new TypeError('offline');
       const res = await api.saveProduction(orderId, payload);
@@ -1085,6 +1095,7 @@ export default function App() {
       showJarjooba: true,
       showCovers: true,
       statusFilter: 'all',
+      sortBy: 'newest',
     });
   };
 
@@ -1205,7 +1216,7 @@ export default function App() {
               onClick={() => setShowStatsModal(true)}
               className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              إحصائيات
+              تقارير
             </button>
           )}
           {canWarehouse && (
@@ -1363,6 +1374,17 @@ export default function App() {
                 <RotateCcw className="w-3 h-3" />
                 <span className="hidden sm:inline">مسح</span>
               </button>
+
+              {canOrdersEdit && (
+                <button
+                  type="button"
+                  onClick={handleResetNew}
+                  className="lg:hidden inline-flex items-center gap-1 h-9 px-3 text-xs font-bold text-white bg-teal-700 rounded-lg hover:bg-teal-800 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>طلب جديد</span>
+                </button>
+              )}
             </div>
 
             {/* Secondary Utilities (desktop + mobile print) */}
@@ -1390,22 +1412,28 @@ export default function App() {
               {canPrintClient && (
                 <button
                   type="button"
-                  onClick={() => setPrintMode('customer')}
+                  onClick={() => {
+                    setPrintModalOrder(formOrder);
+                    setPrintMode('customer');
+                  }}
                   className="inline-flex items-center gap-1.5 h-9 px-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5 text-sky-700" />
-                  <span>طباعة للعميل</span>
+                  <span>طباعة / PDF للعميل</span>
                 </button>
               )}
 
               {canPrintProd && (
                 <button
                   type="button"
-                  onClick={() => setPrintMode('production')}
+                  onClick={() => {
+                    setPrintModalOrder(formOrder);
+                    setPrintMode('production');
+                  }}
                   className="inline-flex items-center gap-1.5 h-9 px-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5 text-amber-700" />
-                  <span>طباعة للإنتاج</span>
+                  <span>طباعة / PDF للإنتاج</span>
                 </button>
               )}
             </div>
@@ -1454,15 +1482,16 @@ export default function App() {
                   onOpenSiraj={(order) => setSirajModalOrder(order)}
                   onPrintCustomer={(order) => {
                     if (!canPrintClient || !canFinance) return;
-                    setFormOrder({ ...order });
+                    setPrintModalOrder(order);
                     setPrintMode('customer');
                   }}
                   onPrintProduction={(order) => {
                     if (!canPrintProd) return;
-                    setFormOrder({ ...order });
+                    setPrintModalOrder(order);
                     setPrintMode('production');
                   }}
                   onStatusFilterChange={(statusFilter) => setFilters({ ...filters, statusFilter })}
+                  onSortChange={(sortBy) => setFilters({ ...filters, sortBy })}
                   onResetFilters={handleResetFilters}
                   onNewOrder={handleResetNew}
                   overdueCount={overdueCount}
@@ -1485,8 +1514,26 @@ export default function App() {
               <div
                 className={`${
                   mobileTab === 'form' && canOrdersEdit ? 'block' : 'hidden lg:block'
-                } lg:col-span-7 lg:order-1`}
+                } lg:col-span-7 lg:order-1 space-y-2.5`}
               >
+                <div className="lg:hidden flex items-center justify-between gap-2 px-3 py-2 bg-white border border-slate-200 rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => setMobileTab('orders')}
+                    className="min-h-10 px-3 inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 bg-slate-100 rounded-lg cursor-pointer"
+                  >
+                    <ArrowRight className="w-3.5 h-3.5" />
+                    <span>العودة لقائمة الطلبات</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResetNew}
+                    className="min-h-10 px-3 inline-flex items-center gap-1 text-xs font-bold text-teal-800 bg-teal-50 border border-teal-200 rounded-lg cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>طلب جديد فارغ</span>
+                  </button>
+                </div>
                 <OrderForm
                   order={formOrder}
                   isEditing={selectedOrderId !== null}
@@ -1550,7 +1597,7 @@ export default function App() {
                       onClick={() => setShowStatsModal(true)}
                       className="h-14 px-3 rounded-xl bg-white border border-slate-200 text-right flex flex-col justify-center cursor-pointer"
                     >
-                      <span className="text-xs font-bold text-slate-900">الإحصائيات</span>
+                      <span className="text-xs font-bold text-slate-900">التقارير</span>
                       <span className="text-[11px] text-slate-500">كشوفات الإنتاج والأمتار</span>
                     </button>
                   )}
@@ -1601,20 +1648,26 @@ export default function App() {
                   {canPrintClient && canFinance && (
                     <button
                       type="button"
-                      onClick={() => setPrintMode('customer')}
+                      onClick={() => {
+                        setPrintModalOrder(formOrder);
+                        setPrintMode('customer');
+                      }}
                       className="h-14 px-3 rounded-xl bg-white border border-slate-200 text-right flex flex-col justify-center cursor-pointer"
                     >
-                      <span className="text-xs font-bold text-sky-800">طباعة للعميل</span>
+                      <span className="text-xs font-bold text-sky-800">طباعة / PDF للعميل</span>
                       <span className="text-[11px] text-slate-500">كشف الطلب المحدد</span>
                     </button>
                   )}
                   {canPrintProd && (
                     <button
                       type="button"
-                      onClick={() => setPrintMode('production')}
+                      onClick={() => {
+                        setPrintModalOrder(formOrder);
+                        setPrintMode('production');
+                      }}
                       className="h-14 px-3 rounded-xl bg-white border border-slate-200 text-right flex flex-col justify-center cursor-pointer"
                     >
-                      <span className="text-xs font-bold text-amber-800">طباعة للإنتاج</span>
+                      <span className="text-xs font-bold text-amber-800">طباعة / PDF للإنتاج</span>
                       <span className="text-[11px] text-slate-500">ورقة تصنيع للورشة</span>
                     </button>
                   )}
@@ -1681,7 +1734,7 @@ export default function App() {
                   onClick={() => setShowStatsModal(true)}
                   className="min-h-14 px-4 py-3 text-xs font-bold text-slate-800 bg-slate-100 rounded-xl cursor-pointer"
                 >
-                  الإحصائيات
+                  التقارير
                 </button>
               )}
               {canAlerts && (
@@ -1744,7 +1797,7 @@ export default function App() {
             className="flex-1 flex flex-col items-center justify-center gap-0.5 text-[11px] font-bold text-slate-600 active:bg-teal-50 cursor-pointer"
           >
             <BarChart3 className="w-4 h-4 text-slate-700" />
-            <span>الإحصائيات</span>
+            <span>التقارير</span>
           </button>
         )}
         {canOrdersView && (
@@ -1878,11 +1931,11 @@ export default function App() {
           onOpenProduction={() => setProductionModalOrder(detailsModalOrder)}
           onOpenSiraj={() => setSirajModalOrder(detailsModalOrder)}
           onPrintCustomer={() => {
-            setFormOrder({ ...detailsModalOrder });
+            setPrintModalOrder(detailsModalOrder);
             setPrintMode('customer');
           }}
           onPrintProduction={() => {
-            setFormOrder({ ...detailsModalOrder });
+            setPrintModalOrder(detailsModalOrder);
             setPrintMode('production');
           }}
           onClose={() => setDetailsModalOrder(null)}
@@ -1919,7 +1972,7 @@ export default function App() {
       {printMode && (
         <PrintPreviewModal
           mode={printMode}
-          order={formOrder}
+          order={printModalOrder || formOrder}
           canPrintClient={canPrintClient}
           canPrintProd={canPrintProd}
           canFinance={canFinance}
@@ -1928,7 +1981,10 @@ export default function App() {
             if (m === 'production' && !canPrintProd) return;
             setPrintMode(m);
           }}
-          onClose={() => setPrintMode(null)}
+          onClose={() => {
+            setPrintMode(null);
+            setPrintModalOrder(null);
+          }}
         />
       )}
 

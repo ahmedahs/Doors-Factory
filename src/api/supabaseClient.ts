@@ -144,13 +144,13 @@ export const supabaseApi = {
       touchedCritical: WarehouseItem[];
     }>('createOrder', order as unknown as Record<string, unknown>),
 
-  updateOrder: (id: string, order: DoorOrder) =>
+  updateOrder: (id: string, order: DoorOrder, expectedUpdatedAt?: string) =>
     callMutate<{
       order: DoorOrder;
       warehouseItems: WarehouseItem[];
       warehouseMovements: WarehouseMovement[];
       touchedCritical: WarehouseItem[];
-    }>('updateOrder', { id, order }),
+    }>('updateOrder', { id, order, expectedUpdatedAt: expectedUpdatedAt || '' }),
 
   deleteOrder: (id: string) =>
     callMutate<{
@@ -184,6 +184,7 @@ export const supabaseApi = {
       producedJarjooba: number;
       producedCovers: number;
       productionLogs: ProductionLog[];
+      allowSurplus?: boolean;
     }
   ) =>
     callMutate<{ order: DoorOrder }>('saveProduction', {

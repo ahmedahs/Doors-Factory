@@ -24,7 +24,12 @@ import {
   SlidersHorizontal,
   Boxes,
   Calendar,
+  Download,
+  Share2,
+  Loader2,
+  ShieldAlert,
 } from 'lucide-react';
+import { downloadOrShareOrderPdf } from '../utils/pdfExport';
 import {
   BomDoorType,
   BomRule,
@@ -409,7 +414,7 @@ export const StatisticsModal: React.FC<StatisticsModalProps> = ({
             <BarChart3 className="w-5 h-5 text-teal-700" />
             <div>
               <h2 className="text-sm sm:text-base font-bold text-slate-900">
-                الإحصائيات وكشوفات الإنتاج والجرد العام
+                التقارير وكشوفات الإنتاج والجرد العام
               </h2>
               <p className="text-[11px] text-slate-500 font-mono-tabular">{dateRangeLabel}</p>
             </div>
@@ -1294,6 +1299,9 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
   onChangeMode,
   onClose,
 }) => {
+  const [pdfBusy, setPdfBusy] = useState<'download' | 'share' | null>(null);
+  const [pdfNotice, setPdfNotice] = useState<string | null>(null);
+
   if (!mode) return null;
   const allowCustomer = canPrintClient && canFinance;
   const effectiveMode: 'customer' | 'production' | null =
@@ -1319,6 +1327,23 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
   }
   const lastReceiverText = lastReceiver || (order.receiverName || '').trim();
 
+  const handleExportPdf = async (preferShare: boolean) => {
+    setPdfBusy(preferShare ? 'share' : 'download');
+    setPdfNotice(null);
+    try {
+      const result = await downloadOrShareOrderPdf(order, effectiveMode, canFinance, preferShare);
+      setPdfNotice(
+        result === 'shared'
+          ? 'تم فتح قائمة المشاركة بنجاح بصيغة PDF.'
+          : 'تم حفظ ملف PDF متوافق مع جميع أجهزة الهاتف والحاسوب.'
+      );
+    } catch (err) {
+      setPdfNotice(err instanceof Error ? err.message : 'تعذّر إنشاء ملف PDF حالياً.');
+    } finally {
+      setPdfBusy(null);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-4 print:static print:bg-white print:p-0">
       <div className="bg-white border border-slate-200 rounded-xl w-full max-w-3xl max-h-[92vh] flex flex-col overflow-hidden print:border-none print:max-h-none print:rounded-none">
@@ -1329,7 +1354,7 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
               <button
                 type="button"
                 onClick={() => onChangeMode('customer')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer min-h-9 sm:min-h-0 ${
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer min-h-10 sm:min-h-0 ${
                   effectiveMode === 'customer' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
                 }`}
               >
@@ -1340,7 +1365,7 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
               <button
                 type="button"
                 onClick={() => onChangeMode('production')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer min-h-9 sm:min-h-0 ${
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer min-h-10 sm:min-h-0 ${
                   effectiveMode === 'production' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
                 }`}
               >
@@ -1349,25 +1374,57 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              disabled={pdfBusy !== null}
+              onClick={() => void handleExportPdf(false)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 sm:py-1.5 text-xs font-bold text-white bg-teal-700 rounded-lg hover:bg-teal-800 disabled:opacity-60 transition-colors cursor-pointer min-h-10 sm:min-h-0"
+            >
+              {pdfBusy === 'download' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              <span>حفظ PDF</span>
+            </button>
+            <button
+              type="button"
+              disabled={pdfBusy !== null}
+              onClick={() => void handleExportPdf(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 sm:py-1.5 text-xs font-bold text-teal-800 bg-teal-50 border border-teal-200 rounded-lg hover:bg-teal-100 disabled:opacity-60 transition-colors cursor-pointer min-h-10 sm:min-h-0"
+            >
+              {pdfBusy === 'share' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Share2 className="w-3.5 h-3.5" />
+              )}
+              <span>مشاركة PDF</span>
+            </button>
             <button
               type="button"
               onClick={() => window.print()}
-              className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-teal-700 rounded-lg hover:bg-teal-800 transition-colors cursor-pointer min-h-9 sm:min-h-0"
+              className="inline-flex items-center gap-1.5 px-3 py-2 sm:py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer min-h-10 sm:min-h-0"
             >
               <Printer className="w-3.5 h-3.5" />
-              <span>طباعة الآن</span>
+              <span className="hidden sm:inline">طباعة مباشرة</span>
             </button>
             <button
               type="button"
               onClick={onClose}
-              className="p-2 text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-200/60 transition-colors cursor-pointer"
+              className="p-2 text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-200/60 transition-colors cursor-pointer min-h-10 min-w-10 flex items-center justify-center sm:min-h-0 sm:min-w-0"
               aria-label="إغلاق"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
         </div>
+
+        {pdfNotice && (
+          <div className="px-4 py-2 text-xs font-semibold bg-teal-50 text-teal-900 border-b border-teal-200 no-print">
+            {pdfNotice}
+          </div>
+        )}
 
         {/* Printable Sheet Content */}
         <div className="p-4 sm:p-8 overflow-y-auto space-y-5 sm:space-y-6 text-slate-900">
@@ -1811,19 +1868,31 @@ export const DeliveryModal: React.FC<DeliveryModalProps> = ({
       errs.push(
         `الأبواب: المصنّع (${producedTotals.doors})، المستلم سابقاً (${summary.totDoors})، المتاح للتسليم (${Math.max(0, producedTotals.doors - summary.totDoors)}).`
       );
+    } else if ((order.doorsCount || 0) > 0 && summary.totDoors + doorsQty > order.doorsCount) {
+      errs.push(
+        `الأبواب: المطلوب بالطلب (${order.doorsCount})، المستلم سابقاً (${summary.totDoors}).`
+      );
     }
     if (summary.totJar + jarQty > producedTotals.jarjooba) {
       errs.push(
         `الجراجيب: المصنّع (${producedTotals.jarjooba})، المستلم سابقاً (${summary.totJar})، المتاح للتسليم (${Math.max(0, producedTotals.jarjooba - summary.totJar)}).`
+      );
+    } else if ((order.jarjoobaCount || 0) > 0 && summary.totJar + jarQty > order.jarjoobaCount) {
+      errs.push(
+        `الجراجيب: المطلوب بالطلب (${order.jarjoobaCount})، المستلم سابقاً (${summary.totJar}).`
       );
     }
     if (summary.totCov + covQty > producedTotals.covers) {
       errs.push(
         `الكفرات: المصنّع (${producedTotals.covers})، المستلم سابقاً (${summary.totCov})، المتاح للتسليم (${Math.max(0, producedTotals.covers - summary.totCov)}).`
       );
+    } else if ((order.coversCount || 0) > 0 && summary.totCov + covQty > order.coversCount) {
+      errs.push(
+        `الكفرات: المطلوب بالطلب (${order.coversCount})، المستلم سابقاً (${summary.totCov}).`
+      );
     }
     if (errs.length > 0) {
-      setFormError(`لا يمكن تسليم كمية أكبر من الكمية المصنّعة: ${errs.join(' | ')}`);
+      setFormError(`لا يمكن تسليم كمية تتجاوز المصنّع أو المطلوب: ${errs.join(' | ')}`);
       return;
     }
     setFormError(null);
@@ -1928,6 +1997,12 @@ export const DeliveryModal: React.FC<DeliveryModalProps> = ({
             >
               استلام المتاح للتسليم
             </button>
+          </div>
+
+          {/* Immutability Policy Notice */}
+          <div className="p-2.5 bg-slate-100 border border-slate-200 rounded-lg text-xs font-semibold text-slate-700 flex items-center gap-2">
+            <ShieldAlert className="w-4 h-4 text-slate-600 shrink-0" />
+            <span>وجبات الاستلام المسجلة ثابتة لمنع التضارب — للتصحيح احذف الوجبة وأدخلها من جديد.</span>
           </div>
 
           {/* Batch Entry Form */}
@@ -2126,6 +2201,18 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
   const fullyDelivered = isOrderFullyDelivered(order);
   const pendingSiraj = isOrderPendingSiraj(order);
   const paymentLogs = order.paymentLogs ?? [];
+  const [pdfBusy, setPdfBusy] = useState(false);
+
+  const handleQuickPdf = async () => {
+    const targetMode: 'customer' | 'production' =
+      canPrintClient && canFinance ? 'customer' : 'production';
+    setPdfBusy(true);
+    try {
+      await downloadOrShareOrderPdf(order, targetMode, canFinance, true);
+    } finally {
+      setPdfBusy(false);
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/45 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-4">
@@ -2393,22 +2480,33 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
                 {order.sirajSold ? 'تم البيع بالسراج ✅' : 'تأكيد البيع في السراج'}
               </button>
             )}
+            {(canPrintProd || (canPrintClient && canFinance)) && (
+              <button
+                type="button"
+                disabled={pdfBusy}
+                onClick={() => void handleQuickPdf()}
+                className="px-3 py-2 sm:py-1.5 text-xs font-bold text-teal-800 bg-teal-50 border border-teal-200 rounded-lg hover:bg-teal-100 inline-flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer min-h-11 sm:min-h-0"
+              >
+                {pdfBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                <span>طباعة / حفظ PDF</span>
+              </button>
+            )}
             {canPrintClient && canFinance && (
               <button
                 type="button"
                 onClick={onPrintCustomer}
-                className="px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 whitespace-nowrap cursor-pointer min-h-10 sm:min-h-0"
+                className="px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 whitespace-nowrap cursor-pointer min-h-11 sm:min-h-0"
               >
-                طباعة للعميل
+                فاتورة للعميل
               </button>
             )}
             {canPrintProd && (
               <button
                 type="button"
                 onClick={onPrintProduction}
-                className="px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 whitespace-nowrap cursor-pointer min-h-10 sm:min-h-0"
+                className="px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 whitespace-nowrap cursor-pointer min-h-11 sm:min-h-0"
               >
-                طباعة للإنتاج
+                ورقة الإنتاج
               </button>
             )}
           </div>
@@ -2436,7 +2534,8 @@ interface ProductionModalProps {
     producedDoors: number,
     producedJarjooba: number,
     producedCovers: number,
-    logs: ProductionLog[]
+    logs: ProductionLog[],
+    allowSurplus?: boolean
   ) => void;
   onClose: () => void;
 }
@@ -2453,6 +2552,7 @@ export const ProductionModal: React.FC<ProductionModalProps> = ({
   const [prodDate, setProdDate] = useState(new Date().toISOString().slice(0, 10));
   const [notes, setNotes] = useState('');
   const [prodError, setProdError] = useState<string | null>(null);
+  const [pendingSurplusConfirm, setPendingSurplusConfirm] = useState(false);
 
   const totals = useMemo(() => {
     // FIX3: strictly sum productionLogs only (0 when empty)
@@ -2470,10 +2570,7 @@ export const ProductionModal: React.FC<ProductionModalProps> = ({
   const remJar = Math.max(0, order.jarjoobaCount - totals.jarjooba);
   const remCov = Math.max(0, order.coversCount - totals.covers);
 
-  const handleAddBatch = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (doorsQty <= 0 && jarQty <= 0 && covQty <= 0) return;
-    setProdError(null);
+  const commitBatch = (allowSurplus: boolean) => {
     const nextLogs: ProductionLog[] = [
       {
         id: `prod-${Date.now()}`,
@@ -2494,11 +2591,34 @@ export const ProductionModal: React.FC<ProductionModalProps> = ({
       { doors: 0, jarjooba: 0, covers: 0 }
     );
     setLogs(nextLogs);
-    onSaveProduction(order.id, nextTotals.doors, nextTotals.jarjooba, nextTotals.covers, nextLogs);
+    setPendingSurplusConfirm(false);
+    setProdError(null);
+    onSaveProduction(
+      order.id,
+      nextTotals.doors,
+      nextTotals.jarjooba,
+      nextTotals.covers,
+      nextLogs,
+      allowSurplus
+    );
     setDoorsQty(0);
     setJarQty(0);
     setCovQty(0);
     setNotes('');
+  };
+
+  const handleAddBatch = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (doorsQty <= 0 && jarQty <= 0 && covQty <= 0) return;
+    setProdError(null);
+    const exceedsDoors = totals.doors + doorsQty > (order.doorsCount || 0);
+    const exceedsJar = totals.jarjooba + jarQty > (order.jarjoobaCount || 0);
+    const exceedsCov = totals.covers + covQty > (order.coversCount || 0);
+    if ((exceedsDoors || exceedsJar || exceedsCov) && !pendingSurplusConfirm) {
+      setPendingSurplusConfirm(true);
+      return;
+    }
+    commitBatch(exceedsDoors || exceedsJar || exceedsCov);
   };
 
   const handleDeleteLog = (id: string) => {
@@ -2562,9 +2682,39 @@ export const ProductionModal: React.FC<ProductionModalProps> = ({
             </button>
           </div>
 
+          <div className="p-2.5 bg-slate-100 border border-slate-200 rounded-lg text-xs font-semibold text-slate-700 flex items-center gap-2">
+            <ShieldAlert className="w-4 h-4 text-slate-600 shrink-0" />
+            <span>وجبات الإنتاج المسجلة ثابتة لمنع التضارب — للتصحيح احذف الوجبة وأدخلها من جديد.</span>
+          </div>
+
           {prodError && (
             <div className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
               {prodError}
+            </div>
+          )}
+
+          {pendingSurplusConfirm && (
+            <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl space-y-2.5 text-amber-950">
+              <div className="font-bold flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+                <span>الكمية المدخلة تتجاوز المطلوب بالطلب — هل تريد ترحيل الفائض إلى الإنتاج المخزني؟</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => commitBatch(true)}
+                  className="min-h-10 px-3.5 py-1.5 rounded-lg bg-amber-700 text-white font-bold hover:bg-amber-800 cursor-pointer"
+                >
+                  تأكيد وحفظ مع ترحيل الفائض
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingSurplusConfirm(false)}
+                  className="min-h-10 px-3.5 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 font-semibold hover:bg-amber-100 cursor-pointer"
+                >
+                  إلغاء وتعديل الكمية
+                </button>
+              </div>
             </div>
           )}
 

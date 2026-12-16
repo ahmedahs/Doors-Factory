@@ -1298,7 +1298,17 @@ async function startServer() {
       return;
     }
     const existing = db.orders[idx];
-    const body = req.body as Partial<DoorOrder>;
+    const body = req.body as Partial<DoorOrder> & { expectedUpdatedAt?: string };
+    if (
+      body.expectedUpdatedAt &&
+      existing.updatedAt &&
+      body.expectedUpdatedAt !== existing.updatedAt
+    ) {
+      res.status(409).json({
+        error: 'تم تعديل هذا الطلب من جهاز آخر قبل حفظك — يرجى تحديث البيانات والمحاولة مرة أخرى.',
+      });
+      return;
+    }
     const canFinance = hasPerm(user, 'finance_view');
     const customerName = String(body.customerName ?? existing.customerName).trim();
     if (!customerName) {
@@ -1425,22 +1435,75 @@ async function startServer() {
       res.status(404).json({ error: 'الطلب غير موجود.' });
       return;
     }
+    const existing = db.orders[idx];
     const rawLogs = Array.isArray(req.body?.productionLogs) ? (req.body.productionLogs as ProductionLog[]) : [];
-    const cleanLogs: ProductionLog[] = rawLogs.map((l, i) => ({
-      id: String(l.id || `prod-${Date.now()}-${i}`),
-      date: String(l.date || new Date().toISOString().slice(0, 10)),
-      doorsQty: int0(l.doorsQty),
-      jarjoobaQty: int0(l.jarjoobaQty),
-      coversQty: int0(l.coversQty),
-      notes: String(l.notes || ''),
-    }));
-    const existingLogs = db.orders[idx].productionLogs || [];
+    const existingLogs = existing.productionLogs || [];
+    const existingById = new Map(existingLogs.map((l) => [l.id, l]));
+
+    const cleanLogs: ProductionLog[] = [];
+    for (let i = 0; i < rawLogs.length; i++) {
+      const l = rawLogs[i];
+      const lid = String(l.id || `prod-${Date.now()}-${i}`);
+      const prev = existingById.get(lid);
+      if (prev) {
+        if (
+          int0(l.doorsQty) !== int0(prev.doorsQty) ||
+          int0(l.jarjoobaQty) !== int0(prev.jarjoobaQty) ||
+          int0(l.coversQty) !== int0(prev.coversQty)
+        ) {
+          res.status(400).json({
+            error: 'وجبة الإنتاج المسجلة ثابتة ولا يمكن تعديلها — لإجراء تصحيح احذف الوجبة وأدخلها من جديد.',
+          });
+          return;
+        }
+        cleanLogs.push(prev);
+      } else {
+        cleanLogs.push({
+          id: lid,
+          date: String(l.date || new Date().toISOString().slice(0, 10)),
+          doorsQty: int0(l.doorsQty),
+          jarjoobaQty: int0(l.jarjoobaQty),
+          coversQty: int0(l.coversQty),
+          notes: String(l.notes || ''),
+        });
+      }
+    }
+
+    const nextPd = cleanLogs.reduce((s, l) => s + l.doorsQty, 0);
+    const nextPj = cleanLogs.reduce((s, l) => s + l.jarjoobaQty, 0);
+    const nextPk = cleanLogs.reduce((s, l) => s + l.coversQty, 0);
+
+    if (
+      nextPd < int0(existing.deliveredDoors) ||
+      nextPj < int0(existing.deliveredJarjooba) ||
+      nextPk < int0(existing.deliveredCovers)
+    ) {
+      res.status(400).json({
+        error: 'لا يمكن حذف وجبة الإنتاج هذه لأن جزءاً منها تم تسليمه للعميل في قائمة الاستلام.',
+      });
+      return;
+    }
+
+    const prevProd = getStrictProducedTotals(existing);
+    const allowSurplus = Boolean(req.body?.allowSurplus);
+    if (
+      !allowSurplus &&
+      ((nextPd > int0(existing.doorsCount) && nextPd > prevProd.doors) ||
+        (nextPj > int0(existing.jarjoobaCount) && nextPj > prevProd.jarjooba) ||
+        (nextPk > int0(existing.coversCount) && nextPk > prevProd.covers))
+    ) {
+      res.status(400).json({
+        error: 'الكمية المنتجة تتجاوز الكمية المطلوبة بالطلب — فعّل خيار الفائض إذا كان الزائد مقصوداً للإنتاج المخزني.',
+      });
+      return;
+    }
+
     const keptIds = new Set(cleanLogs.map((l) => l.id));
     if (!db.tombstones) db.tombstones = emptyTombstones();
     for (const old of existingLogs) {
       if (old.id && !keptIds.has(old.id)) db.tombstones.subLogs[old.id] = nowIso();
     }
-    const order = { ...db.orders[idx], productionLogs: cleanLogs, updatedAt: nowIso() };
+    const order = { ...existing, productionLogs: cleanLogs, updatedAt: nowIso() };
     const prod = getStrictProducedTotals(order);
     order.producedDoors = prod.doors;
     order.producedJarjooba = prod.jarjooba;
@@ -1460,23 +1523,52 @@ async function startServer() {
     }
     const existing = db.orders[idx];
     const rawLogs = Array.isArray(req.body?.deliveryLogs) ? (req.body.deliveryLogs as DeliveryLog[]) : [];
-    const cleanLogs: DeliveryLog[] = rawLogs.map((l, i) => ({
-      id: String(l.id || `deliv-${Date.now()}-${i}`),
-      date: String(l.date || new Date().toISOString().slice(0, 10)),
-      doorsQty: int0(l.doorsQty),
-      jarjoobaQty: int0(l.jarjoobaQty),
-      coversQty: int0(l.coversQty),
-      receiverName: String(l.receiverName || '').trim(),
-      notes: String(l.notes || ''),
-    }));
+    const existingDelById = new Map((existing.deliveryLogs || []).map((l) => [l.id, l]));
+    const cleanLogs: DeliveryLog[] = [];
+    for (let i = 0; i < rawLogs.length; i++) {
+      const l = rawLogs[i];
+      const lid = String(l.id || `deliv-${Date.now()}-${i}`);
+      const prev = existingDelById.get(lid);
+      if (prev) {
+        if (
+          int0(l.doorsQty) !== int0(prev.doorsQty) ||
+          int0(l.jarjoobaQty) !== int0(prev.jarjoobaQty) ||
+          int0(l.coversQty) !== int0(prev.coversQty)
+        ) {
+          res.status(400).json({
+            error: 'وجبة الاستلام المسجلة ثابتة ولا يمكن تعديلها — لإجراء تصحيح احذف الوجبة وأدخلها من جديد.',
+          });
+          return;
+        }
+        cleanLogs.push(prev);
+      } else {
+        cleanLogs.push({
+          id: lid,
+          date: String(l.date || new Date().toISOString().slice(0, 10)),
+          doorsQty: int0(l.doorsQty),
+          jarjoobaQty: int0(l.jarjoobaQty),
+          coversQty: int0(l.coversQty),
+          receiverName: String(l.receiverName || '').trim(),
+          notes: String(l.notes || ''),
+        });
+      }
+    }
     const totDoors = cleanLogs.reduce((s, l) => s + l.doorsQty, 0);
     const totJar = cleanLogs.reduce((s, l) => s + l.jarjoobaQty, 0);
     const totCov = cleanLogs.reduce((s, l) => s + l.coversQty, 0);
 
-    // Server-side validation against strict production logs
+    // Server-side validation against strict production logs & ordered limits
     const prod = getStrictProducedTotals(existing);
     if (totDoors > prod.doors || totJar > prod.jarjooba || totCov > prod.covers) {
       res.status(400).json({ error: 'لا يمكن تسليم كمية أكبر من الكمية المصنّعة في سجل الإنتاج.' });
+      return;
+    }
+    if (
+      totDoors > int0(existing.doorsCount) ||
+      totJar > int0(existing.jarjoobaCount) ||
+      totCov > int0(existing.coversCount)
+    ) {
+      res.status(400).json({ error: 'لا يمكن تسليم كمية أكبر من الكمية المطلوبة في الطلب.' });
       return;
     }
 

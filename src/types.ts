@@ -153,6 +153,13 @@ export interface DropdownLists {
   governorates: string[];
 }
 
+export type OrderSortOption =
+  | 'newest'
+  | 'oldest'
+  | 'order_date_desc'
+  | 'updated_desc'
+  | 'delivery_date_asc';
+
 export interface FilterState {
   searchQuery: string;
   month: string;
@@ -161,6 +168,7 @@ export interface FilterState {
   showJarjooba: boolean;
   showCovers: boolean;
   statusFilter: 'all' | 'active' | 'overdue' | 'upcoming' | 'completed' | 'siraj_pending';
+  sortBy?: OrderSortOption;
 }
 
 export type PrintMode = 'customer' | 'production' | null;

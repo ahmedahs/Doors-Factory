@@ -113,7 +113,7 @@ const httpApi = {
       body: JSON.stringify(order),
     }),
 
-  updateOrder: (id: string, order: DoorOrder) =>
+  updateOrder: (id: string, order: DoorOrder, expectedUpdatedAt?: string) =>
     apiFetch<{
       order: DoorOrder;
       warehouseItems: WarehouseItem[];
@@ -121,7 +121,7 @@ const httpApi = {
       touchedCritical: WarehouseItem[];
     }>(`/api/orders/${encodeURIComponent(id)}`, {
       method: 'PUT',
-      body: JSON.stringify(order),
+      body: JSON.stringify({ ...order, expectedUpdatedAt }),
     }),
 
   deleteOrder: (id: string) =>
@@ -149,6 +149,7 @@ const httpApi = {
       producedJarjooba: number;
       producedCovers: number;
       productionLogs: ProductionLog[];
+      allowSurplus?: boolean;
     }
   ) =>
     apiFetch<{ order: DoorOrder }>(`/api/orders/${encodeURIComponent(orderId)}/production`, {

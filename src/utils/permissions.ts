@@ -11,7 +11,7 @@ export const PERMISSION_LABELS: { key: PermissionKey; label: string }[] = [
   { key: 'siraj', label: 'تأكيد البيع في السراج' },
   { key: 'warehouse', label: 'إدارة المخزن والمواد' },
   { key: 'production_stock', label: 'إدارة الإنتاج المخزني (الفائض)' },
-  { key: 'stats', label: 'عرض الإحصائيات والجرد' },
+  { key: 'stats', label: 'عرض التقارير والجرد' },
   { key: 'alerts', label: 'فحص التنبيهات' },
   { key: 'lists', label: 'تعديل القوائم المنسدلة' },
   { key: 'print_client', label: 'طباعة فاتورة للعميل' },

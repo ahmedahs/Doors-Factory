@@ -689,23 +689,70 @@ BEGIN
       v_clean_logs jsonb := '[]'::jsonb;
       v_kept_ids text[] := ARRAY[]::text[];
       v_pd int := 0; v_pj int := 0; v_pk int := 0;
+      v_prev_pd int := 0; v_prev_pj int := 0; v_prev_pk int := 0;
+      v_req_d int := GREATEST(0, COALESCE((v_ord->>'doorsCount')::int, 0));
+      v_req_j int := GREATEST(0, COALESCE((v_ord->>'jarjoobaCount')::int, 0));
+      v_req_k int := GREATEST(0, COALESCE((v_ord->>'coversCount')::int, 0));
+      v_del_d int := GREATEST(0, COALESCE((v_ord->>'deliveredDoors')::int, 0));
+      v_del_j int := GREATEST(0, COALESCE((v_ord->>'deliveredJarjooba')::int, 0));
+      v_del_k int := GREATEST(0, COALESCE((v_ord->>'deliveredCovers')::int, 0));
+      v_allow_surplus boolean := COALESCE((p_body->>'allowSurplus')::boolean, false);
+      v_prev_log jsonb;
       v_lid text;
+      v_dq int; v_jq int; v_kq int;
     BEGIN
+      FOR v_elem IN SELECT value FROM jsonb_array_elements(COALESCE(v_ord->'productionLogs', '[]'::jsonb)) LOOP
+        v_prev_pd := v_prev_pd + GREATEST(0, COALESCE((v_elem->>'doorsQty')::int, 0));
+        v_prev_pj := v_prev_pj + GREATEST(0, COALESCE((v_elem->>'jarjoobaQty')::int, 0));
+        v_prev_pk := v_prev_pk + GREATEST(0, COALESCE((v_elem->>'coversQty')::int, 0));
+      END LOOP;
+
       FOR v_elem IN SELECT value FROM jsonb_array_elements(v_raw_logs) LOOP
         v_lid := COALESCE(NULLIF(v_elem->>'id', ''), 'prod-' || floor(extract(epoch FROM now()) * 1000)::bigint);
+        v_dq := GREATEST(0, COALESCE((v_elem->>'doorsQty')::int, 0));
+        v_jq := GREATEST(0, COALESCE((v_elem->>'jarjoobaQty')::int, 0));
+        v_kq := GREATEST(0, COALESCE((v_elem->>'coversQty')::int, 0));
+
+        SELECT p INTO v_prev_log
+        FROM jsonb_array_elements(COALESCE(v_ord->'productionLogs', '[]'::jsonb)) p
+        WHERE (p->>'id') = v_lid
+        LIMIT 1;
+
+        IF v_prev_log IS NOT NULL THEN
+          IF v_dq <> GREATEST(0, COALESCE((v_prev_log->>'doorsQty')::int, 0))
+             OR v_jq <> GREATEST(0, COALESCE((v_prev_log->>'jarjoobaQty')::int, 0))
+             OR v_kq <> GREATEST(0, COALESCE((v_prev_log->>'coversQty')::int, 0)) THEN
+            RAISE EXCEPTION 'وجبة الإنتاج المسجلة ثابتة ولا يمكن تعديلها — لإجراء تصحيح احذف الوجبة وأدخلها من جديد.';
+          END IF;
+          v_clean_logs := v_clean_logs || jsonb_build_array(v_prev_log);
+        ELSE
+          v_clean_logs := v_clean_logs || jsonb_build_array(jsonb_build_object(
+            'id', v_lid,
+            'date', COALESCE(NULLIF(v_elem->>'date', ''), v_today),
+            'doorsQty', v_dq,
+            'jarjoobaQty', v_jq,
+            'coversQty', v_kq,
+            'notes', COALESCE(v_elem->>'notes', '')
+          ));
+        END IF;
+
         v_kept_ids := array_append(v_kept_ids, v_lid);
-        v_pd := v_pd + GREATEST(0, COALESCE((v_elem->>'doorsQty')::int, 0));
-        v_pj := v_pj + GREATEST(0, COALESCE((v_elem->>'jarjoobaQty')::int, 0));
-        v_pk := v_pk + GREATEST(0, COALESCE((v_elem->>'coversQty')::int, 0));
-        v_clean_logs := v_clean_logs || jsonb_build_array(jsonb_build_object(
-          'id', v_lid,
-          'date', COALESCE(NULLIF(v_elem->>'date', ''), v_today),
-          'doorsQty', GREATEST(0, COALESCE((v_elem->>'doorsQty')::int, 0)),
-          'jarjoobaQty', GREATEST(0, COALESCE((v_elem->>'jarjoobaQty')::int, 0)),
-          'coversQty', GREATEST(0, COALESCE((v_elem->>'coversQty')::int, 0)),
-          'notes', COALESCE(v_elem->>'notes', '')
-        ));
+        v_pd := v_pd + v_dq;
+        v_pj := v_pj + v_jq;
+        v_pk := v_pk + v_kq;
       END LOOP;
+
+      IF v_pd < v_del_d OR v_pj < v_del_j OR v_pk < v_del_k THEN
+        RAISE EXCEPTION 'لا يمكن حذف وجبة الإنتاج هذه لأن جزءاً منها تم تسليمه للعميل في قائمة الاستلام.';
+      END IF;
+
+      IF NOT v_allow_surplus AND (
+        (v_pd > v_req_d AND v_pd > v_prev_pd) OR
+        (v_pj > v_req_j AND v_pj > v_prev_pj) OR
+        (v_pk > v_req_k AND v_pk > v_prev_pk)
+      ) THEN
+        RAISE EXCEPTION 'الكمية المنتجة تتجاوز الكمية المطلوبة بالطلب — فعّل خيار الفائض إذا كان الزائد مقصوداً للإنتاج المخزني.';
+      END IF;
 
       FOR v_elem IN SELECT value FROM jsonb_array_elements(COALESCE(v_ord->'productionLogs', '[]'::jsonb)) LOOP
         IF COALESCE(v_elem->>'id', '') <> '' AND NOT ((v_elem->>'id') = ANY(v_kept_ids)) THEN
@@ -749,7 +796,9 @@ BEGIN
       v_req_k int := GREATEST(0, COALESCE((v_ord->>'coversCount')::int, 0));
       v_last_rec text := COALESCE(v_ord->>'receiverName', '');
       v_status text := 'قيد التصنيع';
+      v_prev_log jsonb;
       v_lid text;
+      v_dq int; v_jq int; v_kq int;
       v_ps_out jsonb;
     BEGIN
       SELECT
@@ -761,26 +810,51 @@ BEGIN
 
       FOR v_elem IN SELECT value FROM jsonb_array_elements(v_raw_logs) LOOP
         v_lid := COALESCE(NULLIF(v_elem->>'id', ''), 'deliv-' || floor(extract(epoch FROM now()) * 1000)::bigint);
-        v_kept_ids := array_append(v_kept_ids, v_lid);
-        v_dd := v_dd + GREATEST(0, COALESCE((v_elem->>'doorsQty')::int, 0));
-        v_dj := v_dj + GREATEST(0, COALESCE((v_elem->>'jarjoobaQty')::int, 0));
-        v_dk := v_dk + GREATEST(0, COALESCE((v_elem->>'coversQty')::int, 0));
-        IF trim(COALESCE(v_elem->>'receiverName', '')) <> '' THEN
-          v_last_rec := trim(v_elem->>'receiverName');
+        v_dq := GREATEST(0, COALESCE((v_elem->>'doorsQty')::int, 0));
+        v_jq := GREATEST(0, COALESCE((v_elem->>'jarjoobaQty')::int, 0));
+        v_kq := GREATEST(0, COALESCE((v_elem->>'coversQty')::int, 0));
+
+        SELECT d INTO v_prev_log
+        FROM jsonb_array_elements(COALESCE(v_ord->'deliveryLogs', '[]'::jsonb)) d
+        WHERE (d->>'id') = v_lid
+        LIMIT 1;
+
+        IF v_prev_log IS NOT NULL THEN
+          IF v_dq <> GREATEST(0, COALESCE((v_prev_log->>'doorsQty')::int, 0))
+             OR v_jq <> GREATEST(0, COALESCE((v_prev_log->>'jarjoobaQty')::int, 0))
+             OR v_kq <> GREATEST(0, COALESCE((v_prev_log->>'coversQty')::int, 0)) THEN
+            RAISE EXCEPTION 'وجبة الاستلام المسجلة ثابتة ولا يمكن تعديلها — لإجراء تصحيح احذف الوجبة وأدخلها من جديد.';
+          END IF;
+          v_clean_logs := v_clean_logs || jsonb_build_array(v_prev_log);
+          IF trim(COALESCE(v_prev_log->>'receiverName', '')) <> '' THEN
+            v_last_rec := trim(v_prev_log->>'receiverName');
+          END IF;
+        ELSE
+          IF trim(COALESCE(v_elem->>'receiverName', '')) <> '' THEN
+            v_last_rec := trim(v_elem->>'receiverName');
+          END IF;
+          v_clean_logs := v_clean_logs || jsonb_build_array(jsonb_build_object(
+            'id', v_lid,
+            'date', COALESCE(NULLIF(v_elem->>'date', ''), v_today),
+            'doorsQty', v_dq,
+            'jarjoobaQty', v_jq,
+            'coversQty', v_kq,
+            'receiverName', trim(COALESCE(v_elem->>'receiverName', '')),
+            'notes', COALESCE(v_elem->>'notes', '')
+          ));
         END IF;
-        v_clean_logs := v_clean_logs || jsonb_build_array(jsonb_build_object(
-          'id', v_lid,
-          'date', COALESCE(NULLIF(v_elem->>'date', ''), v_today),
-          'doorsQty', GREATEST(0, COALESCE((v_elem->>'doorsQty')::int, 0)),
-          'jarjoobaQty', GREATEST(0, COALESCE((v_elem->>'jarjoobaQty')::int, 0)),
-          'coversQty', GREATEST(0, COALESCE((v_elem->>'coversQty')::int, 0)),
-          'receiverName', trim(COALESCE(v_elem->>'receiverName', '')),
-          'notes', COALESCE(v_elem->>'notes', '')
-        ));
+
+        v_kept_ids := array_append(v_kept_ids, v_lid);
+        v_dd := v_dd + v_dq;
+        v_dj := v_dj + v_jq;
+        v_dk := v_dk + v_kq;
       END LOOP;
 
       IF v_dd > v_pd OR v_dj > v_pj OR v_dk > v_pk THEN
         RAISE EXCEPTION 'لا يمكن تسليم كمية أكبر من الكمية المصنّعة في سجل الإنتاج.';
+      END IF;
+      IF v_dd > v_req_d OR v_dj > v_req_j OR v_dk > v_req_k THEN
+        RAISE EXCEPTION 'لا يمكن تسليم كمية أكبر من الكمية المطلوبة في الطلب.';
       END IF;
 
       FOR v_elem IN SELECT value FROM jsonb_array_elements(COALESCE(v_ord->'deliveryLogs', '[]'::jsonb)) LOOP
@@ -985,6 +1059,11 @@ BEGIN
       IF (v_orders->i->>'id') = v_ord_id THEN v_ord := v_orders->i; v_ord_idx := i; EXIT; END IF;
     END LOOP;
     IF v_ord IS NULL THEN RAISE EXCEPTION 'الطلب غير موجود.'; END IF;
+    IF coalesce(p_body->>'expectedUpdatedAt', '') <> ''
+       AND coalesce(v_ord->>'updatedAt', '') <> ''
+       AND (p_body->>'expectedUpdatedAt') <> (v_ord->>'updatedAt') THEN
+      RAISE EXCEPTION 'تم تعديل هذا الطلب من جهاز آخر قبل حفظك — يرجى تحديث البيانات والمحاولة مرة أخرى.';
+    END IF;
     IF trim(COALESCE(p_body->'order'->>'customerName', v_ord->>'customerName')) = '' THEN
       RAISE EXCEPTION 'يرجى إدخال اسم العميل.';
     END IF;

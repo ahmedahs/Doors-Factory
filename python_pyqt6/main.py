@@ -141,7 +141,7 @@ PERM_ITEMS: list[tuple[str, str]] = [
     ("siraj", "تأكيد البيع في برنامج السراج"),
     ("warehouse", "إدارة المخزن"),
     ("production_stock", "إدارة الإنتاج المخزني (الفائض)"),
-    ("stats", "الإحصائيات وكشوفات الإنتاج"),
+    ("stats", "التقارير وكشوفات الإنتاج"),
     ("alerts", "فحص التنبيهات"),
     ("lists", "تعديل القوائم المنسدلة"),
     ("print_client", "طباعة فاتورة للعميل"),
@@ -2200,7 +2200,7 @@ class StatsDialog(QDialog):
         super().__init__(parent)
         self.db = db
         self.can_view_finance = can_view_finance
-        self.setWindowTitle("الإحصائيات وكشوفات الإنتاج والجرد العام")
+        self.setWindowTitle("التقارير وكشوفات الإنتاج والجرد العام")
         self.resize(1220, 780)
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
 
@@ -2245,12 +2245,12 @@ class StatsDialog(QDialog):
         clr_btn.clicked.connect(self._clear_date_filters)
         top.addWidget(clr_btn)
 
-        show_btn = QPushButton("عرض الإحصائية")
+        show_btn = QPushButton("عرض التقرير")
         show_btn.setObjectName("PrimaryBtn")
         show_btn.clicked.connect(self.load_stats)
         top.addWidget(show_btn)
 
-        print_btn = QPushButton("طباعة الإحصائيات")
+        print_btn = QPushButton("طباعة التقارير")
         print_btn.clicked.connect(self.print_stats_now)
         top.addWidget(print_btn)
         layout.addLayout(top)
@@ -2772,7 +2772,7 @@ class StatsDialog(QDialog):
         )
 
         html = f"""
-        <html dir="rtl"><head><meta charset="utf-8"><title>تقرير الإحصائيات وكشف الإنتاج</title>
+        <html dir="rtl"><head><meta charset="utf-8"><title>التقارير وكشف الإنتاج</title>
         <style>
         body{{font-family:'Times New Roman', Tahoma; margin:20px; background:#fff; color:#0f172a;}}
         h2{{text-align:center; color:#0F766E; margin-bottom:6px;}}
@@ -2786,7 +2786,7 @@ class StatsDialog(QDialog):
         tr:nth-child(even) td{{background:#F8FAFC;}}
         @media print{{ button{{display:none;}} }}
         </style></head><body>
-        <h2>تقرير الإحصائيات وكشوفات الإنتاج — عطاء الوارث</h2>
+        <h2>التقارير وكشوفات الإنتاج — عطاء الوارث</h2>
         <div class="summary">{self.summary_lbl.text()}</div>
         <h3>1) كشوفات الإنتاج الكامل والجزئي</h3>
         <table><tr><th>التاريخ</th><th>رقم الطلب</th><th>العدد</th><th>القياس</th><th>اللون</th><th>الموديل</th><th>النوع</th><th>الحالة</th></tr>{rows_pf or '<tr><td colspan="8">لا توجد سجلات إنتاج في هذه الفترة</td></tr>'}</table>
@@ -3479,6 +3479,10 @@ class DeliveryDialog(QDialog):
         self.lbl_receivers_list.setWordWrap(True)
         layout.addWidget(self.lbl_receivers_list)
 
+        deliv_rule_lbl = QLabel("ملاحظة: الوجبات المسجلة ثابتة لمنع التضارب — للتصحيح احذف الوجبة وأدخلها من جديد.")
+        deliv_rule_lbl.setStyleSheet("background:#FFFBEB; border:1px solid #FDE68A; border-radius:6px; padding:6px 10px; font-size:12px; font-weight:700; color:#92400E;")
+        layout.addWidget(deliv_rule_lbl)
+
         self.logs_table = QTableWidget(0, 7)
         self.logs_table.setHorizontalHeaderLabels(
             ["المعرف", "التاريخ", "اسم المستلم", "أبواب", "جرجوبة", "كفرات", "ملاحظات"]
@@ -3711,6 +3715,10 @@ class ProductionDialog(QDialog):
         sl.addWidget(self.lbl_prod_summary)
         layout.addWidget(self.summary_box)
 
+        prod_rule_lbl = QLabel("ملاحظة: الوجبات المسجلة ثابتة لمنع التضارب — للتصحيح احذف الوجبة وأدخلها من جديد.")
+        prod_rule_lbl.setStyleSheet("background:#FFFBEB; border:1px solid #FDE68A; border-radius:6px; padding:6px 10px; font-size:12px; font-weight:700; color:#92400E;")
+        layout.addWidget(prod_rule_lbl)
+
         form_box = QFrame()
         form_box.setObjectName("PricingGrid")
         fg = QGridLayout(form_box)
@@ -3816,6 +3824,25 @@ class ProductionDialog(QDialog):
         if dq == 0 and jq == 0 and kq == 0:
             QMessageBox.warning(self, "تنبيه", "أدخل كمية واحدة على الأقل للإنتاج")
             return
+        cur_pd, cur_pj, cur_pk = self.db.get_produced_totals(self.order_no)
+        over_parts: list[str] = []
+        if cur_pd + dq > self.dn:
+            over_parts.append(f"الأبواب: سيتم تسجيل {cur_pd + dq} من أصل {self.dn} مطلوب")
+        if cur_pj + jq > self.jn:
+            over_parts.append(f"الجراجيب: سيتم تسجيل {cur_pj + jq} من أصل {self.jn} مطلوب")
+        if cur_pk + kq > self.kn:
+            over_parts.append(f"الكفرات: سيتم تسجيل {cur_pk + kq} من أصل {self.kn} مطلوب")
+        if over_parts:
+            ans = QMessageBox.question(
+                self,
+                "تأكيد تسجيل كمية فائضة",
+                "الكمية المدخلة تتجاوز المطلوب في الفاتورة وسيتم تحويل الفائض للإنتاج المخزني:\n\n"
+                + "\n".join(over_parts)
+                + "\n\nهل تريد متابعة التسجيل؟",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
         self.db.cur.execute(
             "INSERT INTO production_logs (order_no, prod_date, doors_qty, jargouba_qty, kafarat_qty, notes) "
             "VALUES (?,?,?,?,?,?)",
@@ -4069,6 +4096,8 @@ class OrderDetailsDialog(QDialog):
         b_prd.clicked.connect(lambda: (self.accept(), self.main_win.open_production_for_order(self.order_no)))
         b_srj = QPushButton("تم البيع بالسراج ✅" if siraj_sold else "تأكيد البيع في السراج")
         b_srj.clicked.connect(lambda: (self.accept(), self.main_win.open_siraj_for_order(self.order_no)))
+        b_edit = QPushButton("تعديل الطلب")
+        b_edit.clicked.connect(lambda: (self.accept(), self.main_win.open_edit_order_dialog(self.order_no)))
         b_pc = QPushButton("طباعة للعميل")
         b_pc.clicked.connect(lambda: self.main_win.show_invoice(db_row, mode="client"))
         b_pp = QPushButton("طباعة للإنتاج")
@@ -4076,10 +4105,19 @@ class OrderDetailsDialog(QDialog):
         b_cls = QPushButton("إغلاق")
         b_cls.clicked.connect(self.accept)
 
+        b_rec.setVisible(self.main_win.has_perm("delivery"))
+        b_pay.setVisible(self.main_win.has_perm("payments") and self.main_win.has_perm("finance_view"))
+        b_prd.setVisible(self.main_win.has_perm("production"))
+        b_srj.setVisible(self.main_win.has_perm("siraj"))
+        b_edit.setVisible(self.main_win.has_perm("orders_edit"))
+        b_pc.setVisible(self.main_win.has_perm("print_client") and self.main_win.has_perm("finance_view"))
+        b_pp.setVisible(self.main_win.has_perm("print_prod"))
+
         btns.addWidget(b_rec)
         btns.addWidget(b_pay)
         btns.addWidget(b_prd)
         btns.addWidget(b_srj)
+        btns.addWidget(b_edit)
         btns.addWidget(b_pc)
         btns.addWidget(b_pp)
         btns.addStretch(1)
@@ -7749,7 +7787,7 @@ class CloudSyncDialog(QDialog):
         super().__init__(parent)
         self.db = db
         self.did_pull = False
-        self.setWindowTitle("المزامنة السحابية الذكية (Supabase / الموبايل)")
+        self.setWindowTitle("إعدادات المزامنة السحابية (Supabase / الموبايل)")
         self.resize(650, 460)
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
 
@@ -7757,7 +7795,7 @@ class CloudSyncDialog(QDialog):
         layout.setContentsMargins(18, 18, 18, 18)
         layout.setSpacing(12)
 
-        hdr = QLabel("المزامنة السحابية التلقائية (أونلاين / أوفلاين)")
+        hdr = QLabel("إعدادات المزامنة التلقائية (أونلاين / أوفلاين)")
         hdr.setStyleSheet("font-size:16px; font-weight:700; color:#0F172A;")
         desc = QLabel(
             "يربط حاسبة المدير بقاعدة Supabase المجانية وصفحة الموبايل (PWA). عند انقطاع الإنترنت يعمل البرنامج محلياً "
@@ -7940,398 +7978,57 @@ class CloudSyncDialog(QDialog):
             )
 
 
-class MainWindow(QMainWindow):
-    def __init__(self, db: Optional[LegacyDoorsDB] = None, current_user: Optional[dict] = None) -> None:
-        super().__init__()
-        self.db = db if db is not None else LegacyDoorsDB()
-        self.current_user: dict = current_user or {
-            "id": 0,
-            "username": "admin",
-            "full_name": "المدير",
-            "role": "admin",
-            "permissions": default_perms_for_role("admin"),
-        }
+class OrderEditorDialog(QDialog):
+    """نافذة مستقلة لتسجيل طلب جديد أو تعديل طلب محدد"""
+
+    def __init__(
+        self,
+        db: LegacyDoorsDB,
+        main_win: "MainWindow",
+        edit_row: Optional[tuple] = None,
+    ) -> None:
+        super().__init__(main_win)
+        self.db = db
+        self.main_win = main_win
+        self.edit_row = edit_row
         self.fields: dict[str, QWidget] = {}
         self.combos: dict[str, QComboBox] = {}
-        self.current_status_filter = "all"
         self.current_image_path = ""
         self._last_auto_image_path = ""
         self.doors_received = 0
         self.jargouba_received = 0
         self.kafarat_received = 0
-        self.visible_order_nos: list[str] = []
-        self._sync_worker: Optional[CloudAutoSyncWorker] = None
+        self._suppress_wh_hooks = False
+        self.saved_order_no: Optional[str] = None
 
-        self.setWindowTitle("برنامج ابواب - عطاء الوارث - بالدولار")
-        self.resize(1460, 880)
+        self.setWindowTitle("تعديل الطلب" if edit_row else "تسجيل طلب جديد")
+        self.resize(920, 820)
+        self.setMinimumSize(780, 640)
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         self.setStyleSheet(MODERN_QSS)
 
-        self._build_ui()
-        self._apply_permissions()
-        self.clear_form()
-        self.refresh()
-        self.check_alerts(show_popup=False)
-        self.refresh_warehouse_badge()
-
-        # Background Online/Offline Auto-Sync Timer (every 25 seconds)
-        self._sync_timer = QTimer(self)
-        self._sync_timer.setInterval(25_000)
-        self._sync_timer.timeout.connect(lambda: self.trigger_delta_sync(silent=True))
-        self._sync_debounce_timer = QTimer(self)
-        self._sync_debounce_timer.setSingleShot(True)
-        self._sync_debounce_timer.setInterval(1500)
-        self._sync_debounce_timer.timeout.connect(lambda: self.trigger_delta_sync(silent=True))
-
-        if self.db.get_setting("cloud_sync_token", "") and self.db.get_setting("cloud_sync_auto", "1") == "1":
-            self._sync_timer.start()
-            QTimer.singleShot(1200, lambda: self.trigger_delta_sync(silent=True))
-        else:
-            self._update_sync_badge("offline", "أوفلاين ⏸")
-
-        # دعم جسر addons.py إن وُجد
-        try:
-            import addons
-            addons.load_addons(self, self.refresh)
-        except Exception:
-            pass
-
-    def _update_sync_badge(self, state: str, label: str) -> None:
-        if not hasattr(self, "lbl_sync_status"):
-            return
-        self.lbl_sync_status.setText(label)
-        if state == "online":
-            self.lbl_sync_status.setStyleSheet(
-                "background:#ECFDF5; border:1px solid #6EE7B7; border-radius:6px; padding:4px 8px; font-size:11.5px; font-weight:700; color:#065F46;"
-            )
-        elif state == "syncing":
-            self.lbl_sync_status.setStyleSheet(
-                "background:#EFF6FF; border:1px solid #93C5FD; border-radius:6px; padding:4px 8px; font-size:11.5px; font-weight:700; color:#1D4ED8;"
-            )
-        else:
-            self.lbl_sync_status.setStyleSheet(
-                "background:#FFFBEB; border:1px solid #FDE68A; border-radius:6px; padding:4px 8px; font-size:11.5px; font-weight:700; color:#92400E;"
-            )
-
-    def _schedule_auto_sync(self) -> None:
-        if self.db.get_setting("cloud_sync_token", "") and self.db.get_setting("cloud_sync_auto", "1") == "1":
-            self._sync_debounce_timer.start()
-
-    def trigger_delta_sync(self, silent: bool = False) -> None:
-        if self._sync_worker is not None and self._sync_worker.isRunning():
-            return
-        url = self.db.get_setting("cloud_sync_url", "").strip()
-        tok = self.db.get_setting("cloud_sync_token", "").strip()
-        if not url or not tok:
-            self._update_sync_badge("offline", "أوفلاين ⏸")
-            if not silent:
-                self.open_cloud_sync()
-            return
-        self._update_sync_badge("syncing", "جاري المزامنة...")
-        try:
-            payload = build_delta_payload(self.db)
-        except Exception:
-            self._update_sync_badge("offline", "أوفلاين ⏸")
-            return
-        last_remote_ts = self.db.get_setting("cloud_sync_remote_ts", "")
-        last_local_hash = self.db.get_setting("cloud_sync_last_hash", "")
-        self._sync_worker = CloudAutoSyncWorker(
-            url,
-            tok,
-            payload,
-            self,
-            last_remote_ts=last_remote_ts,
-            last_local_hash=last_local_hash,
-        )
-        self._sync_worker.sync_finished.connect(
-            lambda ok, body, err: self._on_delta_sync_done(ok, body, err, silent)
-        )
-        self._sync_worker.start()
-
-    def _on_delta_sync_done(self, ok: bool, body: dict, err: str, silent: bool) -> None:
-        if ok:
-            try:
-                rem_ts = str(body.get("_remoteTs") or "")
-                if rem_ts:
-                    self.db.set_setting("cloud_sync_remote_ts", rem_ts)
-                if body.get("_noChange"):
-                    if body.get("_localHash"):
-                        self.db.set_setting("cloud_sync_last_hash", str(body.get("_localHash")))
-                elif body.get("_pushedOnly"):
-                    if body.get("_localHash"):
-                        self.db.set_setting("cloud_sync_last_hash", str(body.get("_localHash")))
-                elif body.get("_remoteChanged", True):
-                    apply_delta_response(self.db, body)
-                    self.db.set_setting("cloud_sync_last_hash", _payload_hash(build_delta_payload(self.db)))
-                    self.refresh()
-                    self.refresh_warehouse_badge()
-                else:
-                    if body.get("_mergedHash"):
-                        self.db.set_setting("cloud_sync_last_hash", str(body.get("_mergedHash")))
-                backend_lbl = "Supabase ✅" if body.get("storageBackend") == "supabase" else "أونلاين ✅"
-                self._update_sync_badge("online", backend_lbl)
-                if not silent:
-                    QMessageBox.information(self, "المزامنة", f"تمت المزامنة الذكية مع السحابة بنجاح ({backend_lbl}).")
-            except Exception as e:
-                self._update_sync_badge("offline", "أوفلاين ⏸")
-                if not silent:
-                    QMessageBox.warning(self, "تنبيه مزامنة", str(e))
-        else:
-            if "401" in err or "انتهت صلاحية الجلسة" in err:
-                self.db.set_setting("cloud_sync_token", "")
-                self._update_sync_badge("offline", "جلسة منتهية ⏸")
-            else:
-                self._update_sync_badge("offline", "أوفلاين ⏸")
-            if not silent:
-                QMessageBox.warning(self, "أوفلاين", f"تعذر الاتصال بالسيرفر (العمل مستمر محلياً):\n{err}")
-
-    def has_perm(self, key: str) -> bool:
-        if not self.current_user:
-            return False
-        if self.current_user.get("role") == "admin":
-            return True
-        return bool((self.current_user.get("permissions") or {}).get(key, False))
-
-    def _build_ui(self) -> None:
-        central = QWidget()
-        self.setCentralWidget(central)
-        root_layout = QVBoxLayout(central)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(0)
-
-        # Top Header Bar
-        header = QFrame()
-        header.setObjectName("HeaderBar")
-        header.setFixedHeight(54)
-        hl = QHBoxLayout(header)
-        hl.setContentsMargins(16, 0, 16, 0)
-        hl.setSpacing(10)
-
-        brand = QLabel("عطاء الوارث · برنامج الأبواب ($)")
-        brand.setObjectName("BrandTitle")
-        hl.addWidget(brand)
-        hl.addStretch(1)
-
-        self.nav_btns: dict[str, QPushButton] = {}
-        self.nav_warehouse_btn: Optional[QPushButton] = None
-        self.nav_production_stock_btn: Optional[QPushButton] = None
-        for key_id, txt, slot in [
-            ("all", "عرض الكل", self.clear_search),
-            ("alerts", "فحص التنبيهات", lambda: self.check_alerts(show_popup=True)),
-            ("lists", "تعديل القوائم", self.open_options_editor),
-            ("stats", "إحصائيات", self.open_stats),
-            ("warehouse", "المخزن", self.open_warehouse),
-            ("production_stock", "الإنتاج المخزني", self.open_production_stock),
-            ("users_admin", "الحسابات", self.open_users_admin),
-            ("cloud_sync", "ربط الموبايل", self.open_cloud_sync),
-        ]:
-            b = QPushButton(txt)
-            b.setObjectName("NavLink")
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.clicked.connect(slot)
-            self.nav_btns[key_id] = b
-            if key_id == "warehouse":
-                self.nav_warehouse_btn = b
-            if key_id == "production_stock":
-                self.nav_production_stock_btn = b
-            hl.addWidget(b)
-
-        hl.addStretch(1)
-        self.lbl_sync_status = QLabel("أوفلاين ⏸")
-        hl.addWidget(self.lbl_sync_status)
-        self.btn_sync_now = QPushButton("مزامنة الآن")
-        self.btn_sync_now.setStyleSheet("padding:4px 9px; font-size:11.5px; font-weight:700;")
-        self.btn_sync_now.clicked.connect(lambda: self.trigger_delta_sync(silent=False))
-        hl.addWidget(self.btn_sync_now)
-
-        self.lbl_user_chip = QLabel("")
-        self.lbl_user_chip.setStyleSheet(
-            "background:#F1F5F9; border:1px solid #CBD5E1; border-radius:6px; padding:4px 10px; font-size:12px; font-weight:700; color:#0F172A;"
-        )
-        hl.addWidget(self.lbl_user_chip)
-
-        switch_btn = QPushButton("تبديل المستخدم")
-        switch_btn.setStyleSheet("padding:5px 10px; font-size:12px;")
-        switch_btn.clicked.connect(self.switch_user)
-        hl.addWidget(switch_btn)
-
-        self.btn_export_excel = QPushButton("تصدير Excel")
-        self.btn_export_excel.setObjectName("PrimaryBtn")
-        self.btn_export_excel.clicked.connect(self.export_to_excel)
-        hl.addWidget(self.btn_export_excel)
-        root_layout.addWidget(header)
-
-        # Toolbar
-        toolbar = QFrame()
-        toolbar.setObjectName("ToolBar")
-        tl = QHBoxLayout(toolbar)
-        tl.setContentsMargins(20, 8, 20, 8)
-        tl.setSpacing(8)
-
-        self.search_entry = QLineEdit()
-        self.search_entry.setPlaceholderText("بحث بالعميل أو رقم الطلب أو الهاتف...")
-        self.search_entry.setFixedWidth(210)
-        self.search_entry.returnPressed.connect(self.search_invoice)
-        self.search_entry.textChanged.connect(self.refresh)
-        tl.addWidget(self.search_entry)
-
-        self.month_entry = QLineEdit()
-        self.month_entry.setPlaceholderText("الشهر (2026-12)")
-        self.month_entry.setFixedWidth(105)
-        self.month_entry.textChanged.connect(self.refresh)
-        tl.addWidget(self.month_entry)
-
-        self.year_entry = QLineEdit()
-        self.year_entry.setPlaceholderText("السنة (2026)")
-        self.year_entry.setFixedWidth(90)
-        self.year_entry.textChanged.connect(self.refresh)
-        tl.addWidget(self.year_entry)
-
-        search_btn = QPushButton("بحث")
-        search_btn.clicked.connect(self.search_invoice)
-        tl.addWidget(search_btn)
-
-        clr_btn = QPushButton("مسح البحث")
-        clr_btn.clicked.connect(self.clear_search)
-        tl.addWidget(clr_btn)
-
-        tl.addSpacing(8)
-        tl.addWidget(QLabel("القطع:"))
-        self.chk_doors = QCheckBox("ابواب")
-        self.chk_doors.setChecked(True)
-        self.chk_doors.toggled.connect(self._toggle_item)
-        tl.addWidget(self.chk_doors)
-
-        self.chk_jargouba = QCheckBox("جرجوبة")
-        self.chk_jargouba.setChecked(True)
-        self.chk_jargouba.toggled.connect(self._toggle_item)
-        tl.addWidget(self.chk_jargouba)
-
-        self.chk_kafarat = QCheckBox("كفرات")
-        self.chk_kafarat.setChecked(True)
-        self.chk_kafarat.toggled.connect(self._toggle_item)
-        tl.addWidget(self.chk_kafarat)
-
-        tl.addStretch(1)
-
-        self.btn_import_excel = QPushButton("استيراد Excel")
-        self.btn_import_excel.clicked.connect(self.import_from_excel)
-        tl.addWidget(self.btn_import_excel)
-
-        self.btn_print_client = QPushButton("طباعة للعميل")
-        self.btn_print_client.clicked.connect(lambda: self.show_invoice(mode="client"))
-        tl.addWidget(self.btn_print_client)
-
-        self.btn_print_prod = QPushButton("طباعة للإنتاج")
-        self.btn_print_prod.clicked.connect(lambda: self.show_invoice(mode="production"))
-        tl.addWidget(self.btn_print_prod)
-
-        root_layout.addWidget(toolbar)
-
-        # Workspace Splitter
-        ws = QWidget()
-        wl = QHBoxLayout(ws)
-        wl.setContentsMargins(16, 16, 16, 16)
-        wl.setSpacing(16)
-
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        # في RTL العنصر الأول يظهر على اليمين (تسجيل طلب جديد) والثاني على اليسار (قائمة الطلبات)
-        splitter.addWidget(self._build_form_card())
-        splitter.addWidget(self._build_table_card())
-        splitter.setStretchFactor(0, 6)
-        splitter.setStretchFactor(1, 4)
-        splitter.setSizes([830, 570])
-
-        wl.addWidget(splitter)
-        root_layout.addWidget(ws, 1)
-
-    def _build_table_card(self) -> QFrame:
-        card = QFrame()
-        card.setObjectName("Card")
-        v = QVBoxLayout(card)
-        v.setContentsMargins(12, 12, 12, 12)
-        v.setSpacing(10)
-
-        top = QHBoxLayout()
-        top.setSpacing(6)
-        self.filter_tabs: dict[str, QPushButton] = {}
-        for k, label in [
-            ("all", "الكل"),
-            ("active", "قيد التصنيع"),
-            ("overdue", "متأخر"),
-            ("upcoming", "قريب"),
-            ("completed", "تم الاستلام"),
-            ("siraj_pending", "السراج"),
-        ]:
-            b = QPushButton(label)
-            b.setObjectName("FilterTab")
-            b.setProperty("active", k == "all")
-            b.clicked.connect(lambda _=False, key=k: self.set_status_filter(key))
-            self.filter_tabs[k] = b
-            top.addWidget(b)
-
-        top.addStretch(1)
-        self.alert_banner = QPushButton("لا توجد تنبيهات - كلشي تمام")
-        self.alert_banner.setObjectName("AlertBanner")
-        self.alert_banner.setProperty("ok", True)
-        self.alert_banner.clicked.connect(lambda: self.check_alerts(show_popup=True))
-        top.addWidget(self.alert_banner)
-        v.addLayout(top)
-
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels([
-            "رقم الطلب",
-            "اسم العميل",
-            "الابواب",
-            "الجراجيب",
-            "الكفرات",
-        ])
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(40)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.table.setColumnWidth(0, 86)
-        self.table.setColumnWidth(2, 78)
-        self.table.setColumnWidth(3, 82)
-        self.table.setColumnWidth(4, 78)
-        self.table.cellClicked.connect(self.on_row_clicked)
-        self.table.cellDoubleClicked.connect(self.on_row_double_clicked)
-        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.table.customContextMenuRequested.connect(self.on_table_context_menu)
-        v.addWidget(self.table, 1)
-
-        self.table_footer_lbl = QLabel("انقر للتعديل · نقرتين للتفاصيل الكاملة · كليك يمين للاستلام أو الدفعات أو السراج")
-        self.table_footer_lbl.setObjectName("StatLabel")
-        v.addWidget(self.table_footer_lbl)
-        return card
-
-    def _build_form_card(self) -> QFrame:
-        card = QFrame()
-        card.setObjectName("Card")
-        outer = QVBoxLayout(card)
+        outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
         f_head = QFrame()
         f_head.setObjectName("FormHeader")
         fh = QHBoxLayout(f_head)
-        fh.setContentsMargins(14, 10, 14, 10)
+        fh.setContentsMargins(16, 10, 16, 10)
         self.form_title_lbl = QLabel("تسجيل طلب جديد")
         self.form_title_lbl.setStyleSheet("font-size: 16px; font-weight: 700; color: #0F172A;")
         fh.addWidget(self.form_title_lbl)
         fh.addStretch(1)
-        new_btn = QPushButton("طلب جديد")
-        new_btn.clicked.connect(self.clear_form)
-        fh.addWidget(new_btn)
+        self.btn_clear = QPushButton("تفريغ / طلب جديد")
+        self.btn_clear.clicked.connect(self.clear_form)
+        fh.addWidget(self.btn_clear)
         outer.addWidget(f_head)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         body = QWidget()
         bl = QVBoxLayout(body)
-        bl.setContentsMargins(14, 12, 14, 12)
+        bl.setContentsMargins(16, 14, 16, 14)
         bl.setSpacing(12)
 
         # --- 01. بيانات العميل والطلب ---
@@ -8361,11 +8058,25 @@ class MainWindow(QMainWindow):
         bl.addWidget(self._divider())
 
         # --- 02. المواصفات والكميات والتسعير ($) ---
+        s2_hdr = QHBoxLayout()
         s2 = QLabel("02. المواصفات والكميات والتسعير ($)")
         s2.setObjectName("SectionTitle")
-        bl.addWidget(s2)
-
-        self._suppress_wh_hooks = False
+        s2_hdr.addWidget(s2)
+        s2_hdr.addStretch(1)
+        s2_hdr.addWidget(QLabel("القطع المشمولة:"))
+        self.chk_doors = QCheckBox("أبواب")
+        self.chk_doors.setChecked(True)
+        self.chk_doors.toggled.connect(self._toggle_item)
+        s2_hdr.addWidget(self.chk_doors)
+        self.chk_jargouba = QCheckBox("جرجوبة")
+        self.chk_jargouba.setChecked(True)
+        self.chk_jargouba.toggled.connect(self._toggle_item)
+        s2_hdr.addWidget(self.chk_jargouba)
+        self.chk_kafarat = QCheckBox("كفرات")
+        self.chk_kafarat.setChecked(True)
+        self.chk_kafarat.toggled.connect(self._toggle_item)
+        s2_hdr.addWidget(self.chk_kafarat)
+        bl.addLayout(s2_hdr)
 
         g2s = QGridLayout()
         g2s.setSpacing(8)
@@ -8594,7 +8305,6 @@ class MainWindow(QMainWindow):
         self._make_line("other_details")
         bl.addWidget(self.fields["other_details"])
 
-        # Door image picker
         img_box = QFrame()
         img_box.setObjectName("SummaryBox")
         ib = QHBoxLayout(img_box)
@@ -8635,31 +8345,57 @@ class MainWindow(QMainWindow):
         f_foot = QFrame()
         f_foot.setObjectName("FormFooter")
         ff = QHBoxLayout(f_foot)
-        ff.setContentsMargins(14, 10, 14, 10)
+        ff.setContentsMargins(16, 10, 16, 10)
         ff.setSpacing(8)
 
-        self.btn_save = QPushButton("حفظ")
+        self.btn_save = QPushButton("حفظ الطلب الجديد")
         self.btn_save.setObjectName("PrimaryBtn")
         self.btn_save.clicked.connect(self.save)
 
-        self.btn_update = QPushButton("تحديث")
+        self.btn_update = QPushButton("حفظ التعديلات")
         self.btn_update.setObjectName("UpdateBtn")
         self.btn_update.clicked.connect(self.update_order)
 
-        self.btn_clear = QPushButton("اضافة")
-        self.btn_clear.clicked.connect(self.clear_form)
-
-        self.btn_delete = QPushButton("حذف")
+        self.btn_delete = QPushButton("حذف الطلب")
         self.btn_delete.setObjectName("DeleteBtn")
         self.btn_delete.clicked.connect(self.delete_order)
 
+        self.btn_close = QPushButton("إغلاق")
+        self.btn_close.clicked.connect(self.reject)
+
         ff.addWidget(self.btn_save)
         ff.addWidget(self.btn_update)
-        ff.addWidget(self.btn_clear)
         ff.addStretch(1)
         ff.addWidget(self.btn_delete)
+        ff.addWidget(self.btn_close)
         outer.addWidget(f_foot)
-        return card
+
+        self._apply_permissions()
+        if edit_row is not None:
+            self.fill_fields(edit_row)
+        else:
+            self.clear_form()
+
+    def _apply_permissions(self) -> None:
+        can_edit = self.main_win.has_perm("orders_edit")
+        can_del = self.main_win.has_perm("orders_delete")
+        can_fin = self.main_win.has_perm("finance_view")
+        is_edit = self.edit_row is not None
+
+        self.btn_save.setVisible(can_edit and not is_edit)
+        self.btn_update.setVisible(can_edit and is_edit)
+        self.btn_clear.setVisible(can_edit)
+        self.btn_delete.setVisible(can_del and is_edit)
+
+        self.fin_section_box.setVisible(can_fin)
+        self.btn_payments.setVisible(self.main_win.has_perm("payments") and can_fin)
+        self.btn_siraj_form.setVisible(self.main_win.has_perm("siraj"))
+        for pk in ("price", "jargouba_price", "kafarat_price", "maliya_price"):
+            w = self.fields.get(pk)
+            if w is not None:
+                w.setVisible(can_fin)
+        for lbl_s in (self.lbl_doors_sub, self.lbl_jar_sub, self.lbl_kaf_sub, self.lbl_mal_sub):
+            lbl_s.setVisible(can_fin)
 
     def _fl(self, txt: str) -> QLabel:
         l = QLabel(txt)
@@ -8701,7 +8437,6 @@ class MainWindow(QMainWindow):
 
     def _sync_warehouse_dropdowns(self) -> None:
         bracket = door_size_bracket(self._get("measure"))
-        # Sync model options: keep DB options + CNC- presets + faces matching selected bracket
         cb_mod = self.combos.get("model")
         if cb_mod:
             cur_m = cb_mod.currentText()
@@ -8715,7 +8450,6 @@ class MainWindow(QMainWindow):
             cb_mod.setCurrentText(cur_m)
             cb_mod.blockSignals(False)
 
-        # Sync color options with warehouse veneer colors
         cb_col = self.combos.get("color")
         if cb_col:
             cur_c = cb_col.currentText()
@@ -8999,6 +8733,762 @@ class MainWindow(QMainWindow):
         if rate_txt:
             self.db.set_setting("exchange_rate", rate_txt)
 
+    def _update_form_siraj_and_payments_state(
+        self,
+        ono: str,
+        siraj_sold: int = 0,
+        siraj_inv: str = "",
+        siraj_date: str = "",
+        fully_rec: bool = False,
+    ) -> None:
+        pay_logs = self.db.get_payment_logs(ono) if ono else []
+        paid_widget = self.fields.get("paid")
+        if isinstance(paid_widget, QLineEdit):
+            paid_widget.setReadOnly(len(pay_logs) > 0)
+        if pay_logs:
+            self.lbl_pay_logs_hint.setText(
+                f"مسجل {len(pay_logs)} دفعة في سجل الدفعات — أضف أو عدّل الدفعات من زر «تسليم دفعات»"
+            )
+            self.lbl_pay_logs_hint.setVisible(True)
+        else:
+            self.lbl_pay_logs_hint.setVisible(False)
+
+        if siraj_sold == 1:
+            inv_part = f" · فاتورة #{siraj_inv}" if siraj_inv else ""
+            dt_part = f" ({siraj_date})" if siraj_date else ""
+            self.siraj_form_lbl.setText(f"✅ تم البيع في برنامج السراج{inv_part}{dt_part}")
+            self.siraj_form_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #047857;")
+            self.btn_siraj_form.setText("تم البيع بالسراج ✅")
+        elif fully_rec and ono:
+            self.siraj_form_lbl.setText("⚠️ تم الاستلام بالكامل — يجب بيع الفاتورة في برنامج السراج")
+            self.siraj_form_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #BE123C;")
+            self.btn_siraj_form.setText("تأكيد البيع في السراج")
+        else:
+            self.siraj_form_lbl.setText("برنامج السراج: بانتظار اكتمال التسليم")
+            self.siraj_form_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #475569;")
+            self.btn_siraj_form.setText("حالة السراج")
+
+    def _open_current_payments(self) -> None:
+        ono = self._get("order_no").strip()
+        if not ono or not self.main_win._fetch_order_row(ono):
+            QMessageBox.warning(self, "تنبيه", "يرجى حفظ الطلب أولاً لفتح سجل الدفعات.")
+            return
+        self.main_win.open_payments_for_order(ono)
+        updated = self.main_win._fetch_order_row(ono)
+        if updated:
+            self.fill_fields(updated)
+
+    def _open_current_siraj(self) -> None:
+        ono = self._get("order_no").strip()
+        if not ono or not self.main_win._fetch_order_row(ono):
+            QMessageBox.warning(self, "تنبيه", "يرجى حفظ الطلب أولاً لتحديث حالة السراج.")
+            return
+        self.main_win.open_siraj_for_order(ono)
+        updated = self.main_win._fetch_order_row(ono)
+        if updated:
+            self.fill_fields(updated)
+
+    def fill_fields(self, row: tuple) -> None:
+        self.edit_row = row
+        row_list = list(row) + [""] * (len(DB_KEYS) - len(row))
+        d = dict(zip(DB_KEYS, row_list))
+        self.form_title_lbl.setText(f"تعديل الطلب #{d['order_no']} · {d['customer']}")
+        self.setWindowTitle(f"تعديل الطلب #{d['order_no']} · {d['customer']}")
+        try:
+            self.fields["order_no"].setReadOnly(True)
+        except Exception:
+            pass
+
+        self._suppress_wh_hooks = True
+        try:
+            for k in DB_KEYS[1:]:
+                if k in self.fields:
+                    val = d[k]
+                    default = "0" if k in ("jargouba_price", "kafarat_price") else ""
+                    self._set(k, str(val if val not in (None, "") else default))
+
+            if not self._get("order_date"):
+                self._set("order_date", str(date.today()))
+
+            self.doors_received = _to_int(d["doors_received"])
+            self.jargouba_received = _to_int(d["jargouba_received"])
+            self.kafarat_received = _to_int(d["kafarat_received"])
+
+            self._last_auto_image_path = ""
+            self._set_image_preview(str(d["image_path"] or ""))
+
+            has_d = _to_int(self._get("doors_count")) > 0
+            has_j = _to_int(self._get("jargouba_count")) > 0 or (has_d and parse_length_cm(self._get("jargouba_length")) > 0)
+            has_k = _to_int(self._get("kafarat_count")) > 0 or (has_d and parse_length_cm(self._get("kafarat_length")) > 0)
+            if not has_d and not has_j and not has_k:
+                has_d = has_j = has_k = True
+
+            self.chk_doors.blockSignals(True)
+            self.chk_jargouba.blockSignals(True)
+            self.chk_kafarat.blockSignals(True)
+            self.chk_jar_with_doors.blockSignals(True)
+            self.chk_kaf_with_doors.blockSignals(True)
+            self.chk_doors.setChecked(has_d)
+            self.chk_jargouba.setChecked(has_j)
+            self.chk_kafarat.setChecked(has_k)
+            self.chk_jar_with_doors.setChecked(has_d and has_j)
+            self.chk_kaf_with_doors.setChecked(has_d and has_k)
+            self.chk_doors.blockSignals(False)
+            self.chk_jargouba.blockSignals(False)
+            self.chk_kafarat.blockSignals(False)
+            self.chk_jar_with_doors.blockSignals(False)
+            self.chk_kaf_with_doors.blockSignals(False)
+
+            self._sync_warehouse_dropdowns()
+            self._toggle_item()
+            self.toggle_maliya()
+            self.toggle_currency()
+            self.calc_total()
+            fully_rec = is_fully_received(
+                _to_int(d["doors_count"]), _to_int(d["jargouba_count"]), _to_int(d["kafarat_count"]),
+                self.doors_received, self.jargouba_received, self.kafarat_received,
+            )
+            self._update_form_siraj_and_payments_state(
+                str(d["order_no"] or ""),
+                _to_int(d.get("siraj_sold")),
+                str(d.get("siraj_invoice_no") or ""),
+                str(d.get("siraj_sold_date") or ""),
+                fully_rec,
+            )
+        finally:
+            self._suppress_wh_hooks = False
+        self._apply_permissions()
+        self._refresh_warehouse_preview()
+
+    def clear_form(self) -> None:
+        self.edit_row = None
+        self.form_title_lbl.setText("تسجيل طلب جديد")
+        self.setWindowTitle("تسجيل طلب جديد")
+        try:
+            self.fields["order_no"].setReadOnly(False)
+        except Exception:
+            pass
+        self._suppress_wh_hooks = True
+        try:
+            for k in self.fields:
+                self._set(k, "")
+            # اقتراح رقم طلب تلقائي أكبر من أعلى رقم حالي
+            next_num = 1
+            for (ono_raw,) in self.db.cur.execute("SELECT order_no FROM orders").fetchall():
+                s = str(ono_raw or "").strip()
+                if s.isdigit():
+                    next_num = max(next_num, int(s) + 1)
+            self._set("order_no", str(next_num))
+            today_str = str(date.today())
+            self._set("mfg_date", today_str)
+            self._set("delivery_date", today_str)
+            self._set("order_date", today_str)
+            self._set("measure", "90×215")
+            self._set("maliya", "نعم")
+            self._set("paid_currency", "د.ع")
+            self._set("governorate", "كربلاء المقدسة")
+            for z_key in ("jargouba_length", "jargouba_count", "kafarat_length", "kafarat_count", "maliya_count", "maliya_price", "jargouba_price", "kafarat_price"):
+                self._set(z_key, "0")
+            self._set("exchange_rate", self.db.get_setting("exchange_rate", "1500"))
+            self.doors_received = 0
+            self.jargouba_received = 0
+            self.kafarat_received = 0
+            self._last_auto_image_path = ""
+            self._set_image_preview("")
+
+            self.chk_doors.setChecked(True)
+            self.chk_jargouba.setChecked(True)
+            self.chk_kafarat.setChecked(True)
+            self.chk_jar_with_doors.setChecked(True)
+            self.chk_kaf_with_doors.setChecked(True)
+            self._sync_warehouse_dropdowns()
+            self._toggle_item()
+            self.toggle_maliya()
+            self.toggle_currency()
+            self.calc_total()
+            self._update_form_siraj_and_payments_state("")
+        finally:
+            self._suppress_wh_hooks = False
+        self._apply_permissions()
+        self._refresh_warehouse_preview()
+
+    def _collect_vals(self) -> dict[str, str]:
+        self.calc_total()
+        d = {k: self._get(k) for k in self.fields}
+        d["image_path"] = self.current_image_path
+        if not d.get("order_date"):
+            d["order_date"] = str(date.today())
+        d["doors_received"] = str(self.doors_received)
+        d["jargouba_received"] = str(self.jargouba_received)
+        d["kafarat_received"] = str(self.kafarat_received)
+        return d
+
+    def _sync_order_wh(self, v: dict[str, str]) -> list[tuple[str, float, str, float]]:
+        has_d = self.chk_doors.isChecked()
+        return self.db.sync_order_warehouse_deduction(
+            order_no=v["order_no"].strip(),
+            model=v["model"],
+            measure=v["measure"],
+            color=v["color"],
+            doors_count=_to_int(v["doors_count"]),
+            order_date=v["order_date"],
+            has_doors=has_d,
+            jarjooba_included=self.chk_jargouba.isChecked() and (self.chk_jar_with_doors.isChecked() if has_d else _to_int(v["jargouba_count"]) > 0),
+            jarjooba_count=_to_int(v["jargouba_count"]),
+            jarjooba_length=v["jargouba_length"],
+            covers_included=self.chk_kafarat.isChecked() and (self.chk_kaf_with_doors.isChecked() if has_d else _to_int(v["kafarat_count"]) > 0),
+            covers_count=_to_int(v["kafarat_count"]),
+            covers_length=v["kafarat_length"],
+        )
+
+    def choose_image(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(
+            self, "اختر صورة الباب", "", "صور (*.jpg *.jpeg *.png *.bmp *.webp);;كل الملفات (*.*)"
+        )
+        if p:
+            self._last_auto_image_path = ""
+            try:
+                compressed = compress_image_to_local_jpeg(p, IMAGES_DIR, prefix="door", max_dim=800, max_bytes=80 * 1024)
+                self._set_image_preview(compressed)
+            except Exception:
+                self._set_image_preview(p)
+
+    def _set_image_preview(self, path: str, auto_source: str = "") -> None:
+        self.current_image_path = path
+        if path and os.path.exists(path):
+            pix = QPixmap(path).scaled(
+                64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+            self.img_preview.setPixmap(pix)
+            if auto_source:
+                self.img_status_lbl.setText(f"صورة تلقائية من المخزن ({auto_source})")
+            else:
+                self.img_status_lbl.setText(f"تم إرفاق: {os.path.basename(path)}")
+        else:
+            self.img_preview.setPixmap(QPixmap())
+            self.img_preview.setText("لا توجد\nصورة")
+            self.img_status_lbl.setText("صورة الباب: لا توجد صورة")
+        if hasattr(self, "btn_use_wh_img"):
+            img_p, src_nm = self.db.resolve_auto_door_image(
+                self._get("model").strip(),
+                self._get("measure").strip(),
+                self._get("color").strip(),
+            )
+            self.btn_use_wh_img.setVisible(bool(img_p and img_p != self.current_image_path))
+            if img_p:
+                self.btn_use_wh_img.setText(f"صورة المخزن ({src_nm})")
+
+    def save(self) -> None:
+        v = self._collect_vals()
+        v["order_date"] = parse_excel_date(v.get("order_date")) or str(date.today())
+        v["delivery_date"] = parse_excel_date(v.get("delivery_date"))
+        v["mfg_date"] = parse_excel_date(v.get("mfg_date"))
+        if not v["order_no"].strip() or not v["customer"].strip():
+            QMessageBox.warning(self, "تنبيه", "رقم الطلب واسم العميل مطلوبين")
+            return
+        try:
+            tot_usd, paid_iqd, paid_usd, rem_usd, rem_iqd, rate = self.calc_total()
+            price = _to_float(v["price"])
+            mc_val = "0" if v["maliya"].strip() == "لا" else v["maliya_count"]
+            mp_val = 0.0 if v["maliya"].strip() == "لا" else _to_float(v["maliya_price"])
+
+            ono_saved = v["order_no"].strip()
+            self.db.cur.execute(
+                "INSERT INTO orders (order_no,customer,phone,governorate,doors_count,measure,model,color,"
+                "jargouba_length,jargouba_count,kafarat_length,kafarat_count,jargouba_width,lock_type,"
+                "maliya,maliya_count,maliya_price,price,paid,paid_currency,exchange_rate,mfg_date,"
+                "delivery_date,receiver,other_details,remaining,image_path,order_date,doors_received,"
+                "jargouba_received,kafarat_received,jargouba_price,kafarat_price,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    ono_saved, v["customer"].strip(), v["phone"], v["governorate"],
+                    v["doors_count"], v["measure"], v["model"], v["color"],
+                    v["jargouba_length"], v["jargouba_count"], v["kafarat_length"], v["kafarat_count"],
+                    v["jargouba_width"], v["lock_type"], v["maliya"], mc_val, mp_val, price,
+                    _to_float(v["paid"]), v["paid_currency"], rate, v["mfg_date"], v["delivery_date"],
+                    v["receiver"], v["other_details"], rem_usd, v["image_path"], v["order_date"],
+                    v["doors_received"], v["jargouba_received"], v["kafarat_received"],
+                    _to_float(v["jargouba_price"]), _to_float(v["kafarat_price"]), now_iso_utc(),
+                ),
+            )
+            self.db.clear_tombstone("orders", ono_saved)
+            self.db.conn.commit()
+            try:
+                self.db.sync_deposit(ono_saved, _to_float(v["paid"]), v["paid_currency"], rate, v["order_date"])
+            except Exception:
+                pass
+            crit = self._sync_order_wh(v)
+            self.saved_order_no = ono_saved
+            self.main_win.refresh_warehouse_badge()
+            msg = "تم حفظ الطلب وطرح مواده من المخزن بنجاح."
+            if crit:
+                crit_lines = "\n".join(
+                    f"• {nm}: المتبقي {rem:g} {u} (الحد الحرج {ma:g})" for nm, rem, u, ma in crit
+                )
+                msg += f"\n\n⚠️ تنبيه مخزن حرج:\n{crit_lines}"
+                QMessageBox.warning(self, "تم الحفظ · تنبيه مخزن حرج", msg)
+            else:
+                QMessageBox.information(self, "تم", msg)
+            self.main_win.refresh(select_order_no=ono_saved)
+            self.main_win._schedule_auto_sync()
+            self.accept()
+        except sqlite3.IntegrityError:
+            ans = QMessageBox.question(
+                self, "موجود", "رقم الطلب موجود مسبقاً، هل تريد تحديثه؟",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self.update_order()
+        except Exception as e:
+            QMessageBox.critical(self, "خطأ حفظ", str(e))
+
+    def update_order(self) -> None:
+        v = self._collect_vals()
+        if not v["order_no"].strip():
+            QMessageBox.warning(self, "تنبيه", "اختر طلباً أو أدخل رقم الطلب أولاً")
+            return
+        v["order_date"] = parse_excel_date(v.get("order_date")) or str(date.today())
+        v["delivery_date"] = parse_excel_date(v.get("delivery_date"))
+        v["mfg_date"] = parse_excel_date(v.get("mfg_date"))
+        tot_usd, paid_iqd, paid_usd, rem_usd, rem_iqd, rate = self.calc_total()
+        price = _to_float(v["price"])
+        mc_val = "0" if v["maliya"].strip() == "لا" else v["maliya_count"]
+        mp_val = 0.0 if v["maliya"].strip() == "لا" else _to_float(v["maliya_price"])
+        ono_upd = v["order_no"].strip()
+
+        self.db.cur.execute(
+            "UPDATE orders SET customer=?,phone=?,governorate=?,doors_count=?,measure=?,model=?,color=?,"
+            "jargouba_length=?,jargouba_count=?,kafarat_length=?,kafarat_count=?,jargouba_width=?,lock_type=?,"
+            "maliya=?,maliya_count=?,maliya_price=?,price=?,paid=?,paid_currency=?,exchange_rate=?,"
+            "mfg_date=?,delivery_date=?,receiver=?,other_details=?,remaining=?,image_path=?,order_date=?,"
+            "doors_received=?,jargouba_received=?,kafarat_received=?,jargouba_price=?,kafarat_price=?,updated_at=? "
+            "WHERE order_no=?",
+            (
+                v["customer"].strip(), v["phone"], v["governorate"], v["doors_count"],
+                v["measure"], v["model"], v["color"], v["jargouba_length"], v["jargouba_count"],
+                v["kafarat_length"], v["kafarat_count"], v["jargouba_width"], v["lock_type"],
+                v["maliya"], mc_val, mp_val, price, _to_float(v["paid"]), v["paid_currency"], rate,
+                v["mfg_date"], v["delivery_date"], v["receiver"], v["other_details"], rem_usd,
+                v["image_path"], v["order_date"], v["doors_received"], v["jargouba_received"],
+                v["kafarat_received"], _to_float(v["jargouba_price"]), _to_float(v["kafarat_price"]),
+                now_iso_utc(), ono_upd,
+            ),
+        )
+        self.db.clear_tombstone("orders", ono_upd)
+        self.db.conn.commit()
+        try:
+            self.db.sync_deposit(ono_upd, _to_float(v["paid"]), v["paid_currency"], rate, v["order_date"])
+        except Exception:
+            pass
+        crit = self._sync_order_wh(v)
+        self.saved_order_no = ono_upd
+        self.main_win.refresh_warehouse_badge()
+        if crit:
+            crit_lines = "\n".join(
+                f"• {nm}: المتبقي {rem:g} {u} (الحد الحرج {ma:g})" for nm, rem, u, ma in crit
+            )
+            QMessageBox.warning(self, "تم التحديث · تنبيه مخزن حرج", f"تم التحديث وتعديل المخزن.\n\n⚠️ مواد وصلت للحد الحرج:\n{crit_lines}")
+        else:
+            QMessageBox.information(self, "تم", "تم التحديث وتحديث خصم المخزن")
+        self.main_win.refresh(select_order_no=ono_upd)
+        self.main_win._schedule_auto_sync()
+        self.accept()
+
+    def delete_order(self) -> None:
+        no = self._get("order_no").strip()
+        if not no:
+            return
+        ans = QMessageBox.question(
+            self, "حذف", f"تحذف الطلب {no} ؟",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self.db.reverse_order_warehouse_deduction(no)
+            for ps_r in self.db.cur.execute("SELECT id, COALESCE(sync_uid,'') FROM production_stock WHERE source_order_no=?", (no,)).fetchall():
+                self.db.record_tombstone("productionStock", str(ps_r[1] or "").strip() or f"ps-{ps_r[0]}")
+            self.db.record_tombstone("orders", no)
+            self.db.cur.execute("DELETE FROM production_stock WHERE source_order_no=?", (no,))
+            self.db.cur.execute("DELETE FROM payment_logs WHERE order_no=?", (no,))
+            self.db.cur.execute("DELETE FROM delivery_logs WHERE order_no=?", (no,))
+            self.db.cur.execute("DELETE FROM production_logs WHERE order_no=?", (no,))
+            self.db.cur.execute("DELETE FROM orders WHERE order_no=?", (no,))
+            self.db.conn.commit()
+            self.main_win.refresh_warehouse_badge()
+            self.main_win.refresh()
+            self.main_win._schedule_auto_sync()
+            self.accept()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, db: Optional[LegacyDoorsDB] = None, current_user: Optional[dict] = None) -> None:
+        super().__init__()
+        self.db = db if db is not None else LegacyDoorsDB()
+        self.current_user: dict = current_user or {
+            "id": 0,
+            "username": "admin",
+            "full_name": "المدير",
+            "role": "admin",
+            "permissions": default_perms_for_role("admin"),
+        }
+        self.current_status_filter = "all"
+        self.visible_order_nos: list[str] = []
+        self._sync_worker: Optional[CloudAutoSyncWorker] = None
+
+        self.setWindowTitle("برنامج ابواب - عطاء الوارث - بالدولار")
+        self.resize(1460, 880)
+        self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self.setStyleSheet(MODERN_QSS)
+
+        self._build_ui()
+        self._apply_permissions()
+        self.refresh()
+        self.check_alerts(show_popup=False)
+        self.refresh_warehouse_badge()
+
+        # Background Online/Offline Auto-Sync Timer (every 25 seconds)
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setInterval(25_000)
+        self._sync_timer.timeout.connect(lambda: self.trigger_delta_sync(silent=True))
+        self._sync_debounce_timer = QTimer(self)
+        self._sync_debounce_timer.setSingleShot(True)
+        self._sync_debounce_timer.setInterval(1500)
+        self._sync_debounce_timer.timeout.connect(lambda: self.trigger_delta_sync(silent=True))
+
+        if self.db.get_setting("cloud_sync_token", "") and self.db.get_setting("cloud_sync_auto", "1") == "1":
+            self._sync_timer.start()
+            QTimer.singleShot(1200, lambda: self.trigger_delta_sync(silent=True))
+        else:
+            self._update_sync_badge("offline", "أوفلاين ⏸")
+
+        # دعم جسر addons.py إن وُجد
+        try:
+            import addons
+            addons.load_addons(self, self.refresh)
+        except Exception:
+            pass
+
+    def _update_sync_badge(self, state: str, label: str) -> None:
+        if not hasattr(self, "lbl_sync_status"):
+            return
+        self.lbl_sync_status.setText(label)
+        if state == "online":
+            self.lbl_sync_status.setStyleSheet(
+                "background:#ECFDF5; border:1px solid #6EE7B7; border-radius:6px; padding:4px 8px; font-size:11.5px; font-weight:700; color:#065F46;"
+            )
+        elif state == "syncing":
+            self.lbl_sync_status.setStyleSheet(
+                "background:#EFF6FF; border:1px solid #93C5FD; border-radius:6px; padding:4px 8px; font-size:11.5px; font-weight:700; color:#1D4ED8;"
+            )
+        else:
+            self.lbl_sync_status.setStyleSheet(
+                "background:#FFFBEB; border:1px solid #FDE68A; border-radius:6px; padding:4px 8px; font-size:11.5px; font-weight:700; color:#92400E;"
+            )
+
+    def _schedule_auto_sync(self) -> None:
+        if self.db.get_setting("cloud_sync_token", "") and self.db.get_setting("cloud_sync_auto", "1") == "1":
+            self._sync_debounce_timer.start()
+
+    def trigger_delta_sync(self, silent: bool = False) -> None:
+        if self._sync_worker is not None and self._sync_worker.isRunning():
+            return
+        url = self.db.get_setting("cloud_sync_url", "").strip()
+        tok = self.db.get_setting("cloud_sync_token", "").strip()
+        if not url or not tok:
+            self._update_sync_badge("offline", "أوفلاين ⏸")
+            if not silent:
+                self.open_cloud_sync()
+            return
+        self._update_sync_badge("syncing", "جاري المزامنة...")
+        try:
+            payload = build_delta_payload(self.db)
+        except Exception:
+            self._update_sync_badge("offline", "أوفلاين ⏸")
+            return
+        last_remote_ts = self.db.get_setting("cloud_sync_remote_ts", "")
+        last_local_hash = self.db.get_setting("cloud_sync_last_hash", "")
+        self._sync_worker = CloudAutoSyncWorker(
+            url,
+            tok,
+            payload,
+            self,
+            last_remote_ts=last_remote_ts,
+            last_local_hash=last_local_hash,
+        )
+        self._sync_worker.sync_finished.connect(
+            lambda ok, body, err: self._on_delta_sync_done(ok, body, err, silent)
+        )
+        self._sync_worker.start()
+
+    def _on_delta_sync_done(self, ok: bool, body: dict, err: str, silent: bool) -> None:
+        if ok:
+            try:
+                rem_ts = str(body.get("_remoteTs") or "")
+                if rem_ts:
+                    self.db.set_setting("cloud_sync_remote_ts", rem_ts)
+                changed = False
+                if body.get("_noChange"):
+                    if body.get("_localHash"):
+                        self.db.set_setting("cloud_sync_last_hash", str(body.get("_localHash")))
+                elif body.get("_pushedOnly"):
+                    if body.get("_localHash"):
+                        self.db.set_setting("cloud_sync_last_hash", str(body.get("_localHash")))
+                elif body.get("_remoteChanged", True):
+                    apply_delta_response(self.db, body)
+                    self.db.set_setting("cloud_sync_last_hash", _payload_hash(build_delta_payload(self.db)))
+                    changed = True
+                else:
+                    if body.get("_mergedHash"):
+                        self.db.set_setting("cloud_sync_last_hash", str(body.get("_mergedHash")))
+                if changed or not silent:
+                    self.refresh()
+                    self.refresh_warehouse_badge()
+                backend_lbl = "Supabase ✅" if body.get("storageBackend") == "supabase" else "أونلاين ✅"
+                self._update_sync_badge("online", backend_lbl)
+                if not silent:
+                    QMessageBox.information(self, "المزامنة", f"تمت المزامنة الذكية مع السحابة بنجاح ({backend_lbl}).")
+            except Exception as e:
+                self._update_sync_badge("offline", "أوفلاين ⏸")
+                if not silent:
+                    QMessageBox.warning(self, "تنبيه مزامنة", str(e))
+        else:
+            if "401" in err or "انتهت صلاحية الجلسة" in err:
+                self.db.set_setting("cloud_sync_token", "")
+                self._update_sync_badge("offline", "جلسة منتهية ⏸")
+            else:
+                self._update_sync_badge("offline", "أوفلاين ⏸")
+            if not silent:
+                QMessageBox.warning(self, "أوفلاين", f"تعذر الاتصال بالسيرفر (العمل مستمر محلياً):\n{err}")
+
+    def has_perm(self, key: str) -> bool:
+        if not self.current_user:
+            return False
+        if self.current_user.get("role") == "admin":
+            return True
+        return bool((self.current_user.get("permissions") or {}).get(key, False))
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        root_layout = QVBoxLayout(central)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        # Top Header Bar
+        header = QFrame()
+        header.setObjectName("HeaderBar")
+        header.setFixedHeight(56)
+        hl = QHBoxLayout(header)
+        hl.setContentsMargins(16, 0, 16, 0)
+        hl.setSpacing(8)
+
+        brand = QLabel("عطاء الوارث · برنامج الأبواب ($)")
+        brand.setObjectName("BrandTitle")
+        hl.addWidget(brand)
+
+        self.btn_new_order_top = QPushButton("+ طلب جديد")
+        self.btn_new_order_top.setObjectName("PrimaryBtn")
+        self.btn_new_order_top.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_new_order_top.clicked.connect(self.open_new_order_dialog)
+        hl.addWidget(self.btn_new_order_top)
+
+        hl.addStretch(1)
+
+        self.nav_btns: dict[str, QPushButton] = {}
+        self.nav_warehouse_btn: Optional[QPushButton] = None
+        self.nav_production_stock_btn: Optional[QPushButton] = None
+        for key_id, txt, slot in [
+            ("all", "عرض الكل", self.clear_search),
+            ("alerts", "فحص التنبيهات", lambda: self.check_alerts(show_popup=True)),
+            ("lists", "تعديل القوائم", self.open_options_editor),
+            ("stats", "تقارير", self.open_stats),
+            ("warehouse", "المخزن", self.open_warehouse),
+            ("production_stock", "الإنتاج المخزني", self.open_production_stock),
+            ("users_admin", "الحسابات", self.open_users_admin),
+            ("cloud_sync", "إعدادات المزامنة", self.open_cloud_sync),
+        ]:
+            b = QPushButton(txt)
+            b.setObjectName("NavLink")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(slot)
+            self.nav_btns[key_id] = b
+            if key_id == "warehouse":
+                self.nav_warehouse_btn = b
+            if key_id == "production_stock":
+                self.nav_production_stock_btn = b
+            hl.addWidget(b)
+
+        hl.addStretch(1)
+        self.lbl_sync_status = QLabel("أوفلاين ⏸")
+        hl.addWidget(self.lbl_sync_status)
+        self.btn_sync_now = QPushButton("مزامنة الآن")
+        self.btn_sync_now.setStyleSheet("padding:4px 9px; font-size:11.5px; font-weight:700;")
+        self.btn_sync_now.clicked.connect(lambda: self.trigger_delta_sync(silent=False))
+        hl.addWidget(self.btn_sync_now)
+
+        self.lbl_user_chip = QLabel("")
+        self.lbl_user_chip.setStyleSheet(
+            "background:#F1F5F9; border:1px solid #CBD5E1; border-radius:6px; padding:4px 10px; font-size:12px; font-weight:700; color:#0F172A;"
+        )
+        hl.addWidget(self.lbl_user_chip)
+
+        switch_btn = QPushButton("تبديل المستخدم")
+        switch_btn.setStyleSheet("padding:5px 10px; font-size:12px;")
+        switch_btn.clicked.connect(self.switch_user)
+        hl.addWidget(switch_btn)
+
+        self.btn_export_excel = QPushButton("تصدير Excel")
+        self.btn_export_excel.setObjectName("PrimaryBtn")
+        self.btn_export_excel.clicked.connect(self.export_to_excel)
+        hl.addWidget(self.btn_export_excel)
+        root_layout.addWidget(header)
+
+        # Toolbar
+        toolbar = QFrame()
+        toolbar.setObjectName("ToolBar")
+        tl = QHBoxLayout(toolbar)
+        tl.setContentsMargins(18, 8, 18, 8)
+        tl.setSpacing(8)
+
+        self.search_entry = QLineEdit()
+        self.search_entry.setPlaceholderText("بحث بالعميل أو رقم الطلب أو الهاتف...")
+        self.search_entry.setFixedWidth(220)
+        self.search_entry.returnPressed.connect(self.search_invoice)
+        self.search_entry.textChanged.connect(lambda _t: self.refresh())
+        tl.addWidget(self.search_entry)
+
+        self.month_entry = QLineEdit()
+        self.month_entry.setPlaceholderText("الشهر (2026-12)")
+        self.month_entry.setFixedWidth(108)
+        self.month_entry.textChanged.connect(lambda _t: self.refresh())
+        tl.addWidget(self.month_entry)
+
+        self.year_entry = QLineEdit()
+        self.year_entry.setPlaceholderText("السنة (2026)")
+        self.year_entry.setFixedWidth(92)
+        self.year_entry.textChanged.connect(lambda _t: self.refresh())
+        tl.addWidget(self.year_entry)
+
+        search_btn = QPushButton("بحث")
+        search_btn.clicked.connect(self.search_invoice)
+        tl.addWidget(search_btn)
+
+        clr_btn = QPushButton("مسح البحث")
+        clr_btn.clicked.connect(self.clear_search)
+        tl.addWidget(clr_btn)
+
+        tl.addStretch(1)
+
+        self.btn_edit_order = QPushButton("تعديل الطلب المحدد")
+        self.btn_edit_order.setObjectName("UpdateBtn")
+        self.btn_edit_order.clicked.connect(lambda: self.open_edit_order_dialog())
+        tl.addWidget(self.btn_edit_order)
+
+        self.btn_import_excel = QPushButton("استيراد Excel")
+        self.btn_import_excel.clicked.connect(self.import_from_excel)
+        tl.addWidget(self.btn_import_excel)
+
+        self.btn_print_client = QPushButton("طباعة للعميل")
+        self.btn_print_client.clicked.connect(lambda: self.show_invoice(mode="client"))
+        tl.addWidget(self.btn_print_client)
+
+        self.btn_print_prod = QPushButton("طباعة للإنتاج")
+        self.btn_print_prod.clicked.connect(lambda: self.show_invoice(mode="production"))
+        tl.addWidget(self.btn_print_prod)
+
+        root_layout.addWidget(toolbar)
+
+        # Full-Width Orders Table Workspace
+        ws = QWidget()
+        wl = QVBoxLayout(ws)
+        wl.setContentsMargins(14, 12, 14, 12)
+        wl.setSpacing(10)
+        wl.addWidget(self._build_table_card(), 1)
+        root_layout.addWidget(ws, 1)
+
+    def _build_table_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("Card")
+        v = QVBoxLayout(card)
+        v.setContentsMargins(12, 12, 12, 12)
+        v.setSpacing(10)
+
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        self.filter_tabs: dict[str, QPushButton] = {}
+        for k, label in [
+            ("all", "الكل"),
+            ("active", "قيد التصنيع"),
+            ("overdue", "متأخر"),
+            ("upcoming", "قريب"),
+            ("completed", "تم الاستلام"),
+            ("siraj_pending", "السراج"),
+        ]:
+            b = QPushButton(label)
+            b.setObjectName("FilterTab")
+            b.setProperty("active", k == "all")
+            b.clicked.connect(lambda _=False, key=k: self.set_status_filter(key))
+            self.filter_tabs[k] = b
+            top.addWidget(b)
+
+        top.addSpacing(10)
+        lbl_sort = QLabel("فلتر الترتيب:")
+        lbl_sort.setObjectName("FieldLabel")
+        top.addWidget(lbl_sort)
+        self.sort_combo = QComboBox()
+        self.sort_combo.setMinimumWidth(210)
+        self.sort_combo.addItem("رقم الطلب (الأحدث أولاً)", "order_no_desc")
+        self.sort_combo.addItem("رقم الطلب (الأقدم أولاً)", "order_no_asc")
+        self.sort_combo.addItem("تاريخ الطلب (الأحدث أولاً)", "order_date_desc")
+        self.sort_combo.addItem("آخر تحديث (الأحدث تعديلاً)", "updated_at_desc")
+        self.sort_combo.addItem("موعد التسليم (الأقرب أولاً)", "delivery_date_asc")
+        self.sort_combo.currentIndexChanged.connect(lambda _i: self.refresh())
+        top.addWidget(self.sort_combo)
+
+        top.addStretch(1)
+        self.alert_banner = QPushButton("لا توجد تنبيهات - كلشي تمام")
+        self.alert_banner.setObjectName("AlertBanner")
+        self.alert_banner.setProperty("ok", True)
+        self.alert_banner.clicked.connect(lambda: self.check_alerts(show_popup=True))
+        top.addWidget(self.alert_banner)
+        v.addLayout(top)
+
+        self.table = QTableWidget(0, 9)
+        self.table.setHorizontalHeaderLabels([
+            "رقم الطلب",
+            "العميل والهاتف",
+            "المواصفات",
+            "الأبواب (طلب/إنتاج/تسليم)",
+            "الجراجيب (طلب/إنتاج/تسليم)",
+            "الكفرات (طلب/إنتاج/تسليم)",
+            "ت.الطلب / ت.التسليم",
+            "الحالة والسراج",
+            "المتبقي ($)",
+        ])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(42)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnWidth(0, 82)
+        self.table.setColumnWidth(2, 180)
+        self.table.setColumnWidth(3, 155)
+        self.table.setColumnWidth(4, 155)
+        self.table.setColumnWidth(5, 145)
+        self.table.setColumnWidth(6, 155)
+        self.table.setColumnWidth(7, 200)
+        self.table.setColumnWidth(8, 96)
+        self.table.cellClicked.connect(self.on_row_clicked)
+        self.table.cellDoubleClicked.connect(self.on_row_double_clicked)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.on_table_context_menu)
+        v.addWidget(self.table, 1)
+
+        self.table_footer_lbl = QLabel("نقرتين للتفاصيل الكاملة · كليك يمين للاستلام أو الإنتاج أو الدفعات أو التعديل")
+        self.table_footer_lbl.setObjectName("StatLabel")
+        v.addWidget(self.table_footer_lbl)
+        return card
+
     def check_alerts(self, show_popup: bool = False) -> dict[str, tuple[str, str]]:
         today = date.today()
         self.db.cur.execute(
@@ -9144,23 +9634,70 @@ class MainWindow(QMainWindow):
         where = " WHERE " + " AND ".join(conds) if conds else ""
         return where, params
 
-    def refresh(self) -> None:
+    def _selected_order_no(self) -> str:
+        row = self.table.currentRow()
+        if 0 <= row < len(self.visible_order_nos):
+            return self.visible_order_nos[row]
+        return ""
+
+    def refresh(self, select_order_no: Optional[str] = None) -> None:
+        prev_ono = select_order_no if select_order_no is not None else self._selected_order_no()
+        scroll_val = self.table.verticalScrollBar().value()
+
         alerts = self.check_alerts(show_popup=False)
         where, params = self._build_filter()
+
+        prod_map: dict[str, tuple[int, int, int]] = {}
+        for p_ono, p_d, p_j, p_k in self.db.cur.execute(
+            "SELECT order_no, COALESCE(SUM(doors_qty),0), COALESCE(SUM(jargouba_qty),0), COALESCE(SUM(kafarat_qty),0) "
+            "FROM production_logs GROUP BY order_no"
+        ).fetchall():
+            prod_map[str(p_ono)] = (_to_int(p_d), _to_int(p_j), _to_int(p_k))
+
         q = (
-            "SELECT order_no,customer,doors_count,jargouba_count,kafarat_count,"
-            "doors_received,jargouba_received,kafarat_received,delivery_date,receiver,remaining,"
-            "siraj_sold,siraj_invoice_no "
-            f"FROM orders{where} ORDER BY order_date DESC, id DESC"
+            "SELECT id,order_no,customer,phone,governorate,measure,model,color,"
+            "doors_count,jargouba_count,kafarat_count,"
+            "doors_received,jargouba_received,kafarat_received,order_date,delivery_date,receiver,"
+            "remaining,siraj_sold,siraj_invoice_no,updated_at "
+            f"FROM orders{where}"
         )
         self.db.cur.execute(q, params)
         rows = self.db.cur.fetchall()
 
+        sort_mode = self.sort_combo.currentData() if hasattr(self, "sort_combo") else "order_no_desc"
+
+        def _ono_key(row_t: tuple) -> tuple[int, int, str, int]:
+            oid_v = _to_int(row_t[0])
+            s_v = str(row_t[1] or "").strip()
+            if s_v.isdigit():
+                return (1, int(s_v), s_v, oid_v)
+            return (0, 0, s_v, oid_v)
+
+        if sort_mode == "order_no_asc":
+            rows.sort(key=_ono_key)
+        elif sort_mode == "order_date_desc":
+            rows.sort(key=lambda r: (str(r[14] or ""), _ono_key(r)), reverse=True)
+        elif sort_mode == "updated_at_desc":
+            rows.sort(key=lambda r: (str(r[20] or r[14] or ""), _ono_key(r)), reverse=True)
+        elif sort_mode == "delivery_date_asc":
+            rows.sort(key=lambda r: (str(r[15] or "9999-99-99"), str(r[14] or ""), str(r[1] or "")))
+        else:
+            # order_no_desc (افتراضي — يضمن بقاء الطلبات الجديدة في الأعلى وثبات الترتيب عند تعديل الإنتاج)
+            rows.sort(key=_ono_key, reverse=True)
+
+        show_fin = self.has_perm("finance_view")
+        self.table.setColumnHidden(8, not show_fin)
+
         filtered: list[tuple[tuple, str, str]] = []
         for row in rows:
-            ono, cust, dc, jc, kc, dg, jg, kg, dele, recv, rem_usd, ssold, sinv = row
+            (
+                _oid, ono, cust, phone, gov, meas, mod, col,
+                dc, jc, kc, dg, jg, kg, odate, dele, recv,
+                rem_usd, ssold, sinv, _upd
+            ) = row
             dn, jn, kn = _to_int(dc), _to_int(jc), _to_int(kc)
             dgot, jgot, kgot = _to_int(dg), _to_int(jg), _to_int(kg)
+            dp, jp_cnt, kp_cnt = prod_map.get(str(ono), (0, 0, 0))
             rem_qty = max(0, (dn - dgot) + (jn - jgot) + (kn - kgot))
             fully_rec = is_fully_received(dn, jn, kn, dgot, jgot, kgot)
             is_siraj_sold = _to_int(ssold) == 1
@@ -9186,19 +9723,40 @@ class MainWindow(QMainWindow):
             if self.current_status_filter == "active" and fully_rec:
                 continue
 
-            cust_disp = str(cust or "")
+            cust_parts = [str(cust or "")]
+            if str(phone or "").strip():
+                cust_parts.append(str(phone).strip())
+            if str(gov or "").strip():
+                cust_parts.append(str(gov).strip())
+            cust_disp = " · ".join(cust_parts)
+
+            spec_parts = [p for p in [str(meas or "").strip(), str(mod or "").strip(), str(col or "").strip()] if p]
+            spec_disp = " · ".join(spec_parts) or "-"
+
+            d_cell = f"{dn} / {dp} / {dgot}" if (dn > 0 or dp > 0 or dgot > 0) else "-"
+            j_cell = f"{jn} / {jp_cnt} / {jgot}" if (jn > 0 or jp_cnt > 0 or jgot > 0) else "-"
+            k_cell = f"{kn} / {kp_cnt} / {kgot}" if (kn > 0 or kp_cnt > 0 or kgot > 0) else "-"
+            dates_cell = f"{str(odate or '-')} ← {str(dele or '-')}"
+
             if is_siraj_sold:
                 inv_part = f" #{sinv}" if str(sinv or "").strip() else ""
-                cust_disp = f"{cust_disp}  ·  ✅ مباع بالسراج{inv_part}"
-            elif pending_siraj:
-                cust_disp = f"{cust_disp}  ·  ⚠️ يجب البيع بالسراج"
+                status_cell = f"{atxt} · مباع{inv_part}"
+            elif dgot > 0 or jgot > 0 or kgot > 0:
+                status_cell = f"مستلم جزئياً · {atxt}" if not fully_rec else atxt
+            else:
+                status_cell = f"قيد التصنيع · {atxt}" if atxt not in ("-", "قيد التصنيع") else "قيد التصنيع"
 
-            filtered.append(((ono, cust_disp, dn, jn, kn), tag, str(ono)))
+            rem_cell = f"${_to_float(rem_usd):,.2f}" if show_fin else "-"
+
+            filtered.append(((ono, cust_disp, spec_disp, d_cell, j_cell, k_cell, dates_cell, status_cell, rem_cell), tag, str(ono)))
 
         self.table.setRowCount(len(filtered))
         self.visible_order_nos = []
+        restore_row = -1
         for r_idx, (vals, tag, ono_str) in enumerate(filtered):
             self.visible_order_nos.append(ono_str)
+            if prev_ono and ono_str == prev_ono:
+                restore_row = r_idx
             bg = QColor("#FFFFFF")
             if tag == "siraj":
                 bg = QColor("#EEF2FF")
@@ -9210,24 +9768,48 @@ class MainWindow(QMainWindow):
             for c_idx, val in enumerate(vals):
                 item = QTableWidgetItem(str(val or ""))
                 item.setBackground(bg)
-                if c_idx in (0, 2, 3, 4):
+                if c_idx != 1:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if c_idx == 8 and show_fin:
+                    rem_n = _to_float(str(val).replace("$", "").replace(",", ""))
+                    item.setForeground(QColor("#B91C1C") if rem_n > 0.01 else QColor("#047857"))
                 self.table.setItem(r_idx, c_idx, item)
 
+        if restore_row >= 0:
+            self.table.selectRow(restore_row)
+        self.table.verticalScrollBar().setValue(scroll_val)
+
         self.table_footer_lbl.setText(
-            f"المعروض: {len(filtered)} طلب · نقرتين للتفاصيل الكاملة · كليك يمين للاستلام أو الدفعات أو السراج"
+            f"المعروض: {len(filtered)} طلب · نقرتين للتفاصيل الكاملة · كليك يمين للاستلام أو الإنتاج أو الدفعات أو التعديل"
         )
 
     def _fetch_order_row(self, ono: str) -> Optional[tuple]:
         self.db.cur.execute(f"SELECT {ORDERS_SELECT_COLS} FROM orders WHERE order_no=?", (ono,))
         return self.db.cur.fetchone()
 
-    def on_row_clicked(self, row: int, _col: int) -> None:
-        if not (0 <= row < len(self.visible_order_nos)):
+    def open_new_order_dialog(self) -> None:
+        if not self.has_perm("orders_edit"):
+            QMessageBox.warning(self, "صلاحيات", "ليس لديك صلاحية إضافة طلب جديد.")
             return
-        db_row = self._fetch_order_row(self.visible_order_nos[row])
-        if db_row:
-            self.fill_fields(db_row)
+        OrderEditorDialog(self.db, self, edit_row=None).exec()
+
+    def open_edit_order_dialog(self, ono: Optional[str] = None) -> None:
+        if not self.has_perm("orders_edit"):
+            QMessageBox.warning(self, "صلاحيات", "ليس لديك صلاحية تعديل الطلبات.")
+            return
+        target_ono = (ono or self._selected_order_no()).strip()
+        if not target_ono:
+            QMessageBox.warning(self, "تنبيه", "يرجى اختيار طلب من الجدول أولاً.")
+            return
+        db_row = self._fetch_order_row(target_ono)
+        if not db_row:
+            QMessageBox.warning(self, "تنبيه", "لم يتم العثور على بيانات الطلب.")
+            return
+        OrderEditorDialog(self.db, self, edit_row=db_row).exec()
+
+    def on_row_clicked(self, row: int, _col: int) -> None:
+        if 0 <= row < len(self.visible_order_nos):
+            self.table.selectRow(row)
 
     def on_row_double_clicked(self, row: int, _col: int) -> None:
         if not (0 <= row < len(self.visible_order_nos)):
@@ -9235,7 +9817,6 @@ class MainWindow(QMainWindow):
         db_row = self._fetch_order_row(self.visible_order_nos[row])
         if not db_row:
             return
-        self.fill_fields(db_row)
         OrderDetailsDialog(self.db, db_row, self).exec()
 
     def on_table_context_menu(self, pos: QPoint) -> None:
@@ -9250,14 +9831,13 @@ class MainWindow(QMainWindow):
         db_row = self._fetch_order_row(ono)
         is_sold = False
         if db_row:
-            self.fill_fields(db_row)
             d_ctx = dict(zip(DB_KEYS, list(db_row) + [""] * (len(DB_KEYS) - len(db_row))))
             is_sold = _to_int(d_ctx.get("siraj_sold")) == 1
 
         menu = QMenu(self)
         menu.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         act_delivery = menu.addAction("قائمة الاستلام") if self.has_perm("delivery") else None
-        act_payments = menu.addAction("تسليم دفعات (سجل الدفعات)") if self.has_perm("payments") else None
+        act_payments = menu.addAction("تسليم دفعات (سجل الدفعات)") if (self.has_perm("payments") and self.has_perm("finance_view")) else None
         act_production = menu.addAction("كمية الإنتاج من هذا الطلب") if self.has_perm("production") else None
         act_siraj = (
             menu.addAction("✅ مباع في برنامج السراج (تعديل)" if is_sold else "تأكيد البيع في برنامج السراج")
@@ -9265,6 +9845,9 @@ class MainWindow(QMainWindow):
             else None
         )
         menu.addSeparator()
+        act_edit = menu.addAction("تعديل بيانات الطلب") if self.has_perm("orders_edit") else None
+        act_print_c = menu.addAction("طباعة للعميل") if (self.has_perm("print_client") and self.has_perm("finance_view")) else None
+        act_print_p = menu.addAction("طباعة للإنتاج") if self.has_perm("print_prod") else None
         act_details = menu.addAction("عرض الطلب كامل مع التفاصيل")
 
         chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
@@ -9278,82 +9861,21 @@ class MainWindow(QMainWindow):
             self.open_production_for_order(ono)
         elif act_siraj is not None and chosen == act_siraj:
             self.open_siraj_for_order(ono)
+        elif act_edit is not None and chosen == act_edit:
+            self.open_edit_order_dialog(ono)
+        elif act_print_c is not None and chosen == act_print_c and db_row:
+            self.show_invoice(db_row, mode="client")
+        elif act_print_p is not None and chosen == act_print_p and db_row:
+            self.show_invoice(db_row, mode="production")
         elif chosen == act_details and db_row:
             OrderDetailsDialog(self.db, db_row, self).exec()
-
-    def _update_form_siraj_and_payments_state(
-        self,
-        ono: str,
-        siraj_sold: int = 0,
-        siraj_inv: str = "",
-        siraj_date: str = "",
-        fully_rec: bool = False,
-    ) -> None:
-        pay_logs = self.db.get_payment_logs(ono) if ono else []
-        paid_widget = self.fields.get("paid")
-        if isinstance(paid_widget, QLineEdit):
-            paid_widget.setReadOnly(len(pay_logs) > 0)
-        if pay_logs:
-            self.lbl_pay_logs_hint.setText(
-                f"مسجل {len(pay_logs)} دفعة في سجل الدفعات — أضف أو عدّل الدفعات من زر «تسليم دفعات»"
-            )
-            self.lbl_pay_logs_hint.setVisible(True)
-        else:
-            self.lbl_pay_logs_hint.setVisible(False)
-
-        if siraj_sold == 1:
-            inv_part = f" · فاتورة #{siraj_inv}" if siraj_inv else ""
-            dt_part = f" ({siraj_date})" if siraj_date else ""
-            self.siraj_form_lbl.setText(f"✅ تم البيع في برنامج السراج{inv_part}{dt_part}")
-            self.siraj_form_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #047857;")
-            self.btn_siraj_form.setText("تم البيع بالسراج ✅")
-        elif fully_rec and ono:
-            self.siraj_form_lbl.setText("⚠️ تم الاستلام بالكامل — يجب بيع الفاتورة في برنامج السراج")
-            self.siraj_form_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #BE123C;")
-            self.btn_siraj_form.setText("تأكيد البيع في السراج")
-        else:
-            self.siraj_form_lbl.setText("برنامج السراج: بانتظار اكتمال التسليم")
-            self.siraj_form_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #475569;")
-            self.btn_siraj_form.setText("حالة السراج")
-
-    def _open_current_payments(self) -> None:
-        ono = self._get("order_no").strip()
-        if not ono or not self._fetch_order_row(ono):
-            QMessageBox.warning(self, "تنبيه", "يرجى حفظ الطلب أولاً أو اختيار طلب موجود لفتح سجل الدفعات.")
-            return
-        self.open_payments_for_order(ono)
-
-    def _open_current_siraj(self) -> None:
-        ono = self._get("order_no").strip()
-        if not ono or not self._fetch_order_row(ono):
-            QMessageBox.warning(self, "تنبيه", "يرجى حفظ الطلب أولاً أو اختيار طلب موجود لتحديث حالة السراج.")
-            return
-        self.open_siraj_for_order(ono)
 
     def open_payments_for_order(self, ono: str) -> None:
         db_row = self._fetch_order_row(ono)
         if not db_row:
             return
-        dlg = PaymentDialog(self.db, ono, self)
-        dlg.exec()
-        if self._get("order_no").strip() == str(ono):
-            self._set("paid", str(dlg.result_paid_in))
-            self.calc_total()
-            updated = self._fetch_order_row(ono)
-            if updated:
-                d_u = dict(zip(DB_KEYS, list(updated) + [""] * (len(DB_KEYS) - len(updated))))
-                fully_rec = is_fully_received(
-                    _to_int(d_u["doors_count"]), _to_int(d_u["jargouba_count"]), _to_int(d_u["kafarat_count"]),
-                    _to_int(d_u["doors_received"]), _to_int(d_u["jargouba_received"]), _to_int(d_u["kafarat_received"]),
-                )
-                self._update_form_siraj_and_payments_state(
-                    str(ono),
-                    _to_int(d_u.get("siraj_sold")),
-                    str(d_u.get("siraj_invoice_no") or ""),
-                    str(d_u.get("siraj_sold_date") or ""),
-                    fully_rec,
-                )
-        self.refresh()
+        PaymentDialog(self.db, ono, self).exec()
+        self.refresh(select_order_no=ono)
         self._schedule_auto_sync()
 
     def open_siraj_for_order(self, ono: str) -> None:
@@ -9361,21 +9883,7 @@ class MainWindow(QMainWindow):
         if not db_row:
             return
         SirajSaleDialog(self.db, ono, self).exec()
-        updated = self._fetch_order_row(ono)
-        if updated and self._get("order_no").strip() == str(ono):
-            d_u = dict(zip(DB_KEYS, list(updated) + [""] * (len(DB_KEYS) - len(updated))))
-            fully_rec = is_fully_received(
-                _to_int(d_u["doors_count"]), _to_int(d_u["jargouba_count"]), _to_int(d_u["kafarat_count"]),
-                _to_int(d_u["doors_received"]), _to_int(d_u["jargouba_received"]), _to_int(d_u["kafarat_received"]),
-            )
-            self._update_form_siraj_and_payments_state(
-                str(ono),
-                _to_int(d_u.get("siraj_sold")),
-                str(d_u.get("siraj_invoice_no") or ""),
-                str(d_u.get("siraj_sold_date") or ""),
-                fully_rec,
-            )
-        self.refresh()
+        self.refresh(select_order_no=ono)
         self._schedule_auto_sync()
 
     def open_delivery_for_order(self, ono: str) -> None:
@@ -9402,20 +9910,7 @@ class MainWindow(QMainWindow):
             dlg.result_dg, dlg.result_jg, dlg.result_kg,
         )
         siraj_sold = _to_int(d.get("siraj_sold"))
-        if self._get("order_no").strip() == str(ono):
-            self.doors_received = dlg.result_dg
-            self.jargouba_received = dlg.result_jg
-            self.kafarat_received = dlg.result_kg
-            self._set("receiver", dlg.result_receiver)
-            self.update_status_badge()
-            self._update_form_siraj_and_payments_state(
-                str(ono),
-                siraj_sold,
-                str(d.get("siraj_invoice_no") or ""),
-                str(d.get("siraj_sold_date") or ""),
-                fully_rec_now,
-            )
-        self.refresh()
+        self.refresh(select_order_no=ono)
         self._schedule_auto_sync()
         if fully_rec_now and siraj_sold == 0:
             QMessageBox.information(
@@ -9438,292 +9933,13 @@ class MainWindow(QMainWindow):
             kn=_to_int(d["kafarat_count"]),
             parent=self,
         ).exec()
-        self.refresh()
+        self.refresh(select_order_no=ono)
         self._schedule_auto_sync()
-
-    def fill_fields(self, row: tuple) -> None:
-        row_list = list(row) + [""] * (len(DB_KEYS) - len(row))
-        d = dict(zip(DB_KEYS, row_list))
-        self.form_title_lbl.setText(f"تعديل الطلب #{d['order_no']} · {d['customer']}")
-        # FIX1: رقم الطلب ثابت عند التعديل
-        try:
-            self.fields["order_no"].setReadOnly(True)
-        except Exception:
-            pass
-
-        self._suppress_wh_hooks = True
-        try:
-            for k in DB_KEYS[1:]:
-                if k in self.fields:
-                    val = d[k]
-                    default = "0" if k in ("jargouba_price", "kafarat_price") else ""
-                    self._set(k, str(val if val not in (None, "") else default))
-
-            if not self._get("order_date"):
-                self._set("order_date", str(date.today()))
-
-            self.doors_received = _to_int(d["doors_received"])
-            self.jargouba_received = _to_int(d["jargouba_received"])
-            self.kafarat_received = _to_int(d["kafarat_received"])
-
-            self._last_auto_image_path = ""
-            self._set_image_preview(str(d["image_path"] or ""))
-
-            has_d = _to_int(self._get("doors_count")) > 0
-            has_j = _to_int(self._get("jargouba_count")) > 0 or (has_d and parse_length_cm(self._get("jargouba_length")) > 0)
-            has_k = _to_int(self._get("kafarat_count")) > 0 or (has_d and parse_length_cm(self._get("kafarat_length")) > 0)
-            if not has_d and not has_j and not has_k:
-                has_d = has_j = has_k = True
-
-            self.chk_doors.blockSignals(True)
-            self.chk_jargouba.blockSignals(True)
-            self.chk_kafarat.blockSignals(True)
-            self.chk_jar_with_doors.blockSignals(True)
-            self.chk_kaf_with_doors.blockSignals(True)
-            self.chk_doors.setChecked(has_d)
-            self.chk_jargouba.setChecked(has_j)
-            self.chk_kafarat.setChecked(has_k)
-            self.chk_jar_with_doors.setChecked(has_d and has_j)
-            self.chk_kaf_with_doors.setChecked(has_d and has_k)
-            self.chk_doors.blockSignals(False)
-            self.chk_jargouba.blockSignals(False)
-            self.chk_kafarat.blockSignals(False)
-            self.chk_jar_with_doors.blockSignals(False)
-            self.chk_kaf_with_doors.blockSignals(False)
-
-            self._sync_warehouse_dropdowns()
-            self._toggle_item()
-            self.toggle_maliya()
-            self.toggle_currency()
-            self.calc_total()
-            fully_rec = is_fully_received(
-                _to_int(d["doors_count"]), _to_int(d["jargouba_count"]), _to_int(d["kafarat_count"]),
-                self.doors_received, self.jargouba_received, self.kafarat_received,
-            )
-            self._update_form_siraj_and_payments_state(
-                str(d["order_no"] or ""),
-                _to_int(d.get("siraj_sold")),
-                str(d.get("siraj_invoice_no") or ""),
-                str(d.get("siraj_sold_date") or ""),
-                fully_rec,
-            )
-        finally:
-            self._suppress_wh_hooks = False
-        self._refresh_warehouse_preview()
-
-    def clear_form(self) -> None:
-        self.form_title_lbl.setText("تسجيل طلب جديد")
-        try:
-            self.fields["order_no"].setReadOnly(False)
-        except Exception:
-            pass
-        self._suppress_wh_hooks = True
-        try:
-            for k in self.fields:
-                self._set(k, "")
-            today_str = str(date.today())
-            self._set("mfg_date", today_str)
-            self._set("delivery_date", today_str)
-            self._set("order_date", today_str)
-            self._set("measure", "90×215")
-            self._set("maliya", "نعم")
-            self._set("paid_currency", "د.ع")
-            self._set("governorate", "كربلاء المقدسة")
-            for z_key in ("jargouba_length", "jargouba_count", "kafarat_length", "kafarat_count", "maliya_count", "maliya_price", "jargouba_price", "kafarat_price"):
-                self._set(z_key, "0")
-            self._set("exchange_rate", self.db.get_setting("exchange_rate", "1500"))
-            self.doors_received = 0
-            self.jargouba_received = 0
-            self.kafarat_received = 0
-            self._last_auto_image_path = ""
-            self._set_image_preview("")
-
-            self.chk_doors.setChecked(True)
-            self.chk_jargouba.setChecked(True)
-            self.chk_kafarat.setChecked(True)
-            self.chk_jar_with_doors.setChecked(True)
-            self.chk_kaf_with_doors.setChecked(True)
-            self._sync_warehouse_dropdowns()
-            self._toggle_item()
-            self.toggle_maliya()
-            self.toggle_currency()
-            self.calc_total()
-            self._update_form_siraj_and_payments_state("")
-        finally:
-            self._suppress_wh_hooks = False
-        self._refresh_warehouse_preview()
-
-    def _collect_vals(self) -> dict[str, str]:
-        self.calc_total()
-        d = {k: self._get(k) for k in self.fields}
-        d["image_path"] = self.current_image_path
-        if not d.get("order_date"):
-            d["order_date"] = str(date.today())
-        d["doors_received"] = str(self.doors_received)
-        d["jargouba_received"] = str(self.jargouba_received)
-        d["kafarat_received"] = str(self.kafarat_received)
-        return d
-
-    def _sync_order_wh(self, v: dict[str, str]) -> list[tuple[str, float, str, float]]:
-        has_d = self.chk_doors.isChecked()
-        return self.db.sync_order_warehouse_deduction(
-            order_no=v["order_no"].strip(),
-            model=v["model"],
-            measure=v["measure"],
-            color=v["color"],
-            doors_count=_to_int(v["doors_count"]),
-            order_date=v["order_date"],
-            has_doors=has_d,
-            jarjooba_included=self.chk_jargouba.isChecked() and (self.chk_jar_with_doors.isChecked() if has_d else _to_int(v["jargouba_count"]) > 0),
-            jarjooba_count=_to_int(v["jargouba_count"]),
-            jarjooba_length=v["jargouba_length"],
-            covers_included=self.chk_kafarat.isChecked() and (self.chk_kaf_with_doors.isChecked() if has_d else _to_int(v["kafarat_count"]) > 0),
-            covers_count=_to_int(v["kafarat_count"]),
-            covers_length=v["kafarat_length"],
-        )
-
-    def save(self) -> None:
-        v = self._collect_vals()
-        v["order_date"] = parse_excel_date(v.get("order_date")) or str(date.today())
-        v["delivery_date"] = parse_excel_date(v.get("delivery_date"))
-        v["mfg_date"] = parse_excel_date(v.get("mfg_date"))
-        if not v["order_no"].strip() or not v["customer"].strip():
-            QMessageBox.warning(self, "تنبيه", "رقم الطلب واسم العميل مطلوبين")
-            return
-        try:
-            tot_usd, paid_iqd, paid_usd, rem_usd, rem_iqd, rate = self.calc_total()
-            price = _to_float(v["price"])
-            mc_val = "0" if v["maliya"].strip() == "لا" else v["maliya_count"]
-            mp_val = 0.0 if v["maliya"].strip() == "لا" else _to_float(v["maliya_price"])
-
-            ono_saved = v["order_no"].strip()
-            self.db.cur.execute(
-                "INSERT INTO orders (order_no,customer,phone,governorate,doors_count,measure,model,color,"
-                "jargouba_length,jargouba_count,kafarat_length,kafarat_count,jargouba_width,lock_type,"
-                "maliya,maliya_count,maliya_price,price,paid,paid_currency,exchange_rate,mfg_date,"
-                "delivery_date,receiver,other_details,remaining,image_path,order_date,doors_received,"
-                "jargouba_received,kafarat_received,jargouba_price,kafarat_price,updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    ono_saved, v["customer"].strip(), v["phone"], v["governorate"],
-                    v["doors_count"], v["measure"], v["model"], v["color"],
-                    v["jargouba_length"], v["jargouba_count"], v["kafarat_length"], v["kafarat_count"],
-                    v["jargouba_width"], v["lock_type"], v["maliya"], mc_val, mp_val, price,
-                    _to_float(v["paid"]), v["paid_currency"], rate, v["mfg_date"], v["delivery_date"],
-                    v["receiver"], v["other_details"], rem_usd, v["image_path"], v["order_date"],
-                    v["doors_received"], v["jargouba_received"], v["kafarat_received"],
-                    _to_float(v["jargouba_price"]), _to_float(v["kafarat_price"]), now_iso_utc(),
-                ),
-            )
-            self.db.clear_tombstone("orders", ono_saved)
-            self.db.conn.commit()
-            try:
-                self.db.sync_deposit(ono_saved, _to_float(v["paid"]), v["paid_currency"], rate, v["order_date"])
-            except Exception:
-                pass
-            crit = self._sync_order_wh(v)
-            self.refresh_warehouse_badge()
-            msg = "تم حفظ الطلب وطرح مواده من المخزن بنجاح."
-            if crit:
-                crit_lines = "\n".join(
-                    f"• {nm}: المتبقي {rem:g} {u} (الحد الحرج {ma:g})" for nm, rem, u, ma in crit
-                )
-                msg += f"\n\n⚠️ تنبيه مخزن حرج:\n{crit_lines}"
-                QMessageBox.warning(self, "تم الحفظ · تنبيه مخزن حرج", msg)
-            else:
-                QMessageBox.information(self, "تم", msg)
-            self.refresh()
-            self._schedule_auto_sync()
-        except sqlite3.IntegrityError:
-            ans = QMessageBox.question(
-                self, "موجود", "رقم الطلب موجود مسبقاً، هل تريد تحديثه؟",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            )
-            if ans == QMessageBox.StandardButton.Yes:
-                self.update_order()
-        except Exception as e:
-            QMessageBox.critical(self, "خطأ حفظ", str(e))
-
-    def update_order(self) -> None:
-        v = self._collect_vals()
-        if not v["order_no"].strip():
-            QMessageBox.warning(self, "تنبيه", "اختر طلباً أو أدخل رقم الطلب أولاً")
-            return
-        v["order_date"] = parse_excel_date(v.get("order_date")) or str(date.today())
-        v["delivery_date"] = parse_excel_date(v.get("delivery_date"))
-        v["mfg_date"] = parse_excel_date(v.get("mfg_date"))
-        tot_usd, paid_iqd, paid_usd, rem_usd, rem_iqd, rate = self.calc_total()
-        price = _to_float(v["price"])
-        mc_val = "0" if v["maliya"].strip() == "لا" else v["maliya_count"]
-        mp_val = 0.0 if v["maliya"].strip() == "لا" else _to_float(v["maliya_price"])
-        ono_upd = v["order_no"].strip()
-
-        self.db.cur.execute(
-            "UPDATE orders SET customer=?,phone=?,governorate=?,doors_count=?,measure=?,model=?,color=?,"
-            "jargouba_length=?,jargouba_count=?,kafarat_length=?,kafarat_count=?,jargouba_width=?,lock_type=?,"
-            "maliya=?,maliya_count=?,maliya_price=?,price=?,paid=?,paid_currency=?,exchange_rate=?,"
-            "mfg_date=?,delivery_date=?,receiver=?,other_details=?,remaining=?,image_path=?,order_date=?,"
-            "doors_received=?,jargouba_received=?,kafarat_received=?,jargouba_price=?,kafarat_price=?,updated_at=? "
-            "WHERE order_no=?",
-            (
-                v["customer"].strip(), v["phone"], v["governorate"], v["doors_count"],
-                v["measure"], v["model"], v["color"], v["jargouba_length"], v["jargouba_count"],
-                v["kafarat_length"], v["kafarat_count"], v["jargouba_width"], v["lock_type"],
-                v["maliya"], mc_val, mp_val, price, _to_float(v["paid"]), v["paid_currency"], rate,
-                v["mfg_date"], v["delivery_date"], v["receiver"], v["other_details"], rem_usd,
-                v["image_path"], v["order_date"], v["doors_received"], v["jargouba_received"],
-                v["kafarat_received"], _to_float(v["jargouba_price"]), _to_float(v["kafarat_price"]),
-                now_iso_utc(), ono_upd,
-            ),
-        )
-        self.db.clear_tombstone("orders", ono_upd)
-        self.db.conn.commit()
-        try:
-            self.db.sync_deposit(ono_upd, _to_float(v["paid"]), v["paid_currency"], rate, v["order_date"])
-        except Exception:
-            pass
-        crit = self._sync_order_wh(v)
-        self.refresh_warehouse_badge()
-        if crit:
-            crit_lines = "\n".join(
-                f"• {nm}: المتبقي {rem:g} {u} (الحد الحرج {ma:g})" for nm, rem, u, ma in crit
-            )
-            QMessageBox.warning(self, "تم التحديث · تنبيه مخزن حرج", f"تم التحديث وتعديل المخزن.\n\n⚠️ مواد وصلت للحد الحرج:\n{crit_lines}")
-        else:
-            QMessageBox.information(self, "تم", "تم التحديث وتحديث خصم المخزن")
-        self.refresh()
-        self._schedule_auto_sync()
-
-    def delete_order(self) -> None:
-        no = self._get("order_no").strip()
-        if not no:
-            return
-        ans = QMessageBox.question(
-            self, "حذف", f"تحذف الطلب {no} ؟",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if ans == QMessageBox.StandardButton.Yes:
-            self.db.reverse_order_warehouse_deduction(no)
-            for ps_r in self.db.cur.execute("SELECT id, COALESCE(sync_uid,'') FROM production_stock WHERE source_order_no=?", (no,)).fetchall():
-                self.db.record_tombstone("productionStock", str(ps_r[1] or "").strip() or f"ps-{ps_r[0]}")
-            self.db.record_tombstone("orders", no)
-            self.db.cur.execute("DELETE FROM production_stock WHERE source_order_no=?", (no,))
-            self.db.cur.execute("DELETE FROM payment_logs WHERE order_no=?", (no,))
-            self.db.cur.execute("DELETE FROM delivery_logs WHERE order_no=?", (no,))
-            self.db.cur.execute("DELETE FROM production_logs WHERE order_no=?", (no,))
-            self.db.cur.execute("DELETE FROM orders WHERE order_no=?", (no,))
-            self.db.conn.commit()
-            self.refresh_warehouse_badge()
-            self.refresh()
-            self.clear_form()
-            self._schedule_auto_sync()
 
     def search_invoice(self) -> None:
         q = self.search_entry.text().strip()
         m = self.month_entry.text().strip()
         y = self.year_entry.text().strip()
-        if not q and not m and not y:
-            q = self._get("order_no").strip() or self._get("customer").strip()
         if not q and not m and not y:
             QMessageBox.warning(self, "بحث", "اكتب اسم العميل او رقم الفاتورة، او حدد شهر / سنة")
             return
@@ -9731,52 +9947,10 @@ class MainWindow(QMainWindow):
             self.db.cur.execute(f"SELECT {ORDERS_SELECT_COLS} FROM orders WHERE order_no=?", (q,))
             row_exact = self.db.cur.fetchone()
             if row_exact:
-                self.refresh()
-                self.fill_fields(row_exact)
-                self.show_invoice(row_exact, mode="client")
+                self.refresh(select_order_no=q)
+                OrderDetailsDialog(self.db, row_exact, self).exec()
                 return
         self.refresh()
-        if len(self.visible_order_nos) == 1:
-            r = self._fetch_order_row(self.visible_order_nos[0])
-            if r:
-                self.fill_fields(r)
-
-    def choose_image(self) -> None:
-        p, _ = QFileDialog.getOpenFileName(
-            self, "اختر صورة الباب", "", "صور (*.jpg *.jpeg *.png *.bmp *.webp);;كل الملفات (*.*)"
-        )
-        if p:
-            self._last_auto_image_path = ""
-            try:
-                compressed = compress_image_to_local_jpeg(p, IMAGES_DIR, prefix="door", max_dim=800, max_bytes=80 * 1024)
-                self._set_image_preview(compressed)
-            except Exception:
-                self._set_image_preview(p)
-
-    def _set_image_preview(self, path: str, auto_source: str = "") -> None:
-        self.current_image_path = path
-        if path and os.path.exists(path):
-            pix = QPixmap(path).scaled(
-                64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
-            )
-            self.img_preview.setPixmap(pix)
-            if auto_source:
-                self.img_status_lbl.setText(f"صورة تلقائية من المخزن ({auto_source})")
-            else:
-                self.img_status_lbl.setText(f"تم إرفاق: {os.path.basename(path)}")
-        else:
-            self.img_preview.setPixmap(QPixmap())
-            self.img_preview.setText("لا توجد\nصورة")
-            self.img_status_lbl.setText("صورة الباب: لا توجد صورة")
-        if hasattr(self, "btn_use_wh_img"):
-            img_p, src_nm = self.db.resolve_auto_door_image(
-                self._get("model").strip(),
-                self._get("measure").strip(),
-                self._get("color").strip(),
-            )
-            self.btn_use_wh_img.setVisible(bool(img_p and img_p != self.current_image_path))
-            if img_p:
-                self.btn_use_wh_img.setText(f"صورة المخزن ({src_nm})")
 
     def _apply_permissions(self) -> None:
         role = str(self.current_user.get("role") or "custom")
@@ -9797,27 +9971,16 @@ class MainWindow(QMainWindow):
                 self.nav_btns[k].setVisible(vis)
 
         can_edit_orders = self.has_perm("orders_edit")
-        can_delete_orders = self.has_perm("orders_delete")
         can_finance = self.has_perm("finance_view")
 
-        self.btn_save.setVisible(can_edit_orders)
-        self.btn_update.setVisible(can_edit_orders)
-        self.btn_clear.setVisible(can_edit_orders)
-        self.btn_delete.setVisible(can_delete_orders)
+        self.btn_new_order_top.setVisible(can_edit_orders)
+        self.btn_edit_order.setVisible(can_edit_orders)
         self.btn_export_excel.setVisible(self.has_perm("export_excel"))
-        self.btn_import_excel.setVisible(self.has_perm("export_excel"))
-        self.btn_print_client.setVisible(self.has_perm("print_client"))
+        self.btn_import_excel.setVisible(self.has_perm("export_excel") and can_edit_orders)
+        self.btn_print_client.setVisible(self.has_perm("print_client") and can_finance)
         self.btn_print_prod.setVisible(self.has_perm("print_prod"))
-
-        self.fin_section_box.setVisible(can_finance)
-        self.btn_payments.setVisible(self.has_perm("payments"))
-        self.btn_siraj_form.setVisible(self.has_perm("siraj"))
-        for pk in ("price", "jargouba_price", "kafarat_price", "maliya_price"):
-            w = self.fields.get(pk)
-            if w is not None:
-                w.setVisible(can_finance)
-        for lbl_s in (self.lbl_doors_sub, self.lbl_jar_sub, self.lbl_kaf_sub, self.lbl_mal_sub):
-            lbl_s.setVisible(can_finance)
+        if hasattr(self, "table"):
+            self.table.setColumnHidden(8, not can_finance)
 
     def switch_user(self) -> None:
         dlg = LoginDialog(self.db, self)
@@ -9840,7 +10003,7 @@ class MainWindow(QMainWindow):
 
     def open_cloud_sync(self) -> None:
         if not self.has_perm("users_admin"):
-            QMessageBox.warning(self, "صلاحيات", "المزامنة السحابية مخصصة للمدير فقط.")
+            QMessageBox.warning(self, "صلاحيات", "إعدادات المزامنة مخصصة للمدير فقط.")
             return
         dlg = CloudSyncDialog(self.db, self)
         dlg.exec()
@@ -9861,20 +10024,12 @@ class MainWindow(QMainWindow):
         if not self.has_perm("lists"):
             QMessageBox.warning(self, "صلاحيات", "ليس لديك صلاحية تعديل القوائم.")
             return
-        dlg = OptionsEditorDialog(self.db, self)
-        dlg.exec()
-        for k, cb in self.combos.items():
-            cur_val = cb.currentText()
-            cb.blockSignals(True)
-            cb.clear()
-            cb.addItems(self.db.get_opts(k))
-            cb.setCurrentText(cur_val)
-            cb.blockSignals(False)
+        OptionsEditorDialog(self.db, self).exec()
         self._schedule_auto_sync()
 
     def open_stats(self) -> None:
         if not self.has_perm("stats"):
-            QMessageBox.warning(self, "صلاحيات", "ليس لديك صلاحية عرض الإحصائيات.")
+            QMessageBox.warning(self, "صلاحيات", "ليس لديك صلاحية عرض التقارير.")
             return
         StatsDialog(self.db, self, can_view_finance=self.has_perm("finance_view")).exec()
 
@@ -9909,23 +10064,18 @@ class MainWindow(QMainWindow):
         self._schedule_auto_sync()
 
     def show_invoice(self, row: Optional[tuple] = None, mode: str = "client") -> None:
+        if mode == "client" and (not self.has_perm("print_client") or not self.has_perm("finance_view")):
+            QMessageBox.warning(self, "صلاحيات", "طباعة فاتورة العميل محجوبة لحسابك.")
+            return
         if row is None:
-            v = self._collect_vals()
-            if not v["order_no"]:
-                QMessageBox.warning(self, "فاتورة", "اختر طلب اولا")
+            ono_sel = self._selected_order_no()
+            if not ono_sel:
+                QMessageBox.warning(self, "فاتورة", "اختر طلباً من الجدول أولاً")
                 return
-            tot_usd, paid_iqd, paid_usd, rem_usd, rem_iqd, rate = self.calc_total()
-            row = (
-                0, v["order_no"], v["customer"], v["phone"], v["governorate"], v["doors_count"],
-                v["measure"], v["model"], v["color"], v["jargouba_length"], v["jargouba_count"],
-                v["kafarat_length"], v["kafarat_count"], v["jargouba_width"], v["lock_type"],
-                v["maliya"], v["maliya_count"], _to_float(v["maliya_price"]), _to_float(v["price"]),
-                _to_float(v["paid"]), v["paid_currency"], rate, v["mfg_date"], v["delivery_date"],
-                v["receiver"], v["other_details"], rem_usd, v["image_path"], v["order_date"],
-                v["doors_received"], v["jargouba_received"], v["kafarat_received"],
-                _to_float(v["jargouba_price"]), _to_float(v["kafarat_price"]),
-                "0", "", "",
-            )
+            row = self._fetch_order_row(ono_sel)
+            if not row:
+                QMessageBox.warning(self, "فاتورة", "تعذّر جلب بيانات الطلب المحدد")
+                return
 
         row_list = list(row) + [""] * (len(DB_KEYS) - len(row))
         d = dict(zip(DB_KEYS, row_list))
