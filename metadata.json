@@ -1,0 +1,6 @@
+{
+  "name": "عطاء الوارث - نظام إدارة طلبات الأبواب",
+  "description": "نظام حديث ومتكامل لإدارة طلبات تصنيع الأبواب والجراجيب والكفرات والحسابات المالية بالدولار والدينار.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

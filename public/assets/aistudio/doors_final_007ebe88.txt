@@ -1,0 +1,983 @@
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+import sqlite3, traceback, base64
+from datetime import date, datetime
+import webbrowser
+import os
+import tempfile
+from openpyxl import Workbook, load_workbook
+
+FONT = ("Times New Roman", 14)
+FONT_B = ("Times New Roman", 14, "bold")
+FONT_H = ("Times New Roman", 16, "bold")
+FONT_PRINT = "'Times New Roman'"
+
+def img_to_base64(path):
+    try:
+        if path and os.path.exists(path):
+            with open(path, "rb") as f:
+                ext = os.path.splitext(path)[1].lower().replace(".", "") or "png"
+                if ext == "jpg": ext = "jpeg"
+                return f"data:image/{ext};base64," + base64.b64encode(f.read()).decode()
+    except: pass
+    return ""
+
+conn = sqlite3.connect("doors.db")
+cur = conn.cursor()
+cur.execute("CREATE TABLE IF NOT EXISTS orders ("
+"id INTEGER PRIMARY KEY AUTOINCREMENT,"
+"order_no TEXT UNIQUE,"
+"customer TEXT,"
+"phone TEXT,"
+"governorate TEXT,"
+"doors_count TEXT,"
+"measure TEXT,"
+"model TEXT,"
+"color TEXT,"
+"jargouba_length TEXT,"
+"jargouba_count TEXT,"
+"kafarat_length TEXT,"
+"kafarat_count TEXT,"
+"jargouba_width TEXT,"
+"lock_type TEXT,"
+"maliya TEXT,"
+"maliya_count TEXT,"
+"maliya_price REAL,"
+"price REAL,"
+"paid REAL,"
+"paid_currency TEXT,"
+"exchange_rate REAL,"
+"mfg_date TEXT,"
+"delivery_date TEXT,"
+"receiver TEXT,"
+"other_details TEXT,"
+"remaining REAL,"
+"image_path TEXT,"
+"order_date TEXT,"
+"doors_received TEXT,"
+"jargouba_received TEXT,"
+"kafarat_received TEXT,"
+"jargouba_price REAL,"
+"kafarat_price REAL)")
+for _col in ["order_date","doors_received","jargouba_received","kafarat_received","jargouba_price","kafarat_price"]:
+    try: cur.execute(f"ALTER TABLE orders ADD COLUMN {_col} TEXT")
+    except: pass
+conn.commit()
+cur.execute("CREATE TABLE IF NOT EXISTS dropdown_options (id INTEGER PRIMARY KEY AUTOINCREMENT, cat TEXT, val TEXT)")
+cur.execute("CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)")
+conn.commit()
+
+def get_setting(k, default=""):
+    try:
+        cur.execute("SELECT v FROM settings WHERE k=?", (k,))
+        r = cur.fetchone()
+        return r[0] if r else default
+    except: return default
+def set_setting(k, v):
+    try:
+        cur.execute("INSERT OR REPLACE INTO settings (k,v) VALUES (?,?)", (k, v))
+        conn.commit()
+    except: pass
+
+defaults = {
+"model": ["موديل كلاسيك","موديل حديث","موديل تركي","موديل عراقي","موديل 1","موديل 2","موديل 3","موديل 4"],
+"color": ["ابيض","اسود","بني","ذهبي","رصاصي","بيجي","خشبي","فضي"],
+"lock_type": ["كيلون نوع 1","كيلون نوع 2","كيلون نوع 3","كيلون نوع 4"],
+"maliya": ["نعم","لا"],
+"paid_currency": ["$","د.ع"],
+}
+for cat, vals in defaults.items():
+    cur.execute("SELECT COUNT(*) FROM dropdown_options WHERE cat=?", (cat,))
+    if cur.fetchone()[0] == 0:
+        for v in vals:
+            cur.execute("INSERT INTO dropdown_options (cat,val) VALUES (?,?)", (cat, v))
+conn.commit()
+def get_opts(cat):
+    cur.execute("SELECT val FROM dropdown_options WHERE cat=? ORDER BY id", (cat,))
+    return [r[0] for r in cur.fetchall()]
+
+def _to_int(v):
+    try: return int(float(str(v or 0).strip() or 0))
+    except: return 0
+def _to_float(v):
+    try: return float(str(v or 0).strip() or 0)
+    except: return 0.0
+
+
+def parse_excel_date(v):
+    if v is None: return ""
+    if hasattr(v, "strftime"):
+        try: return v.strftime("%Y-%m-%d")
+        except: pass
+    s = str(v).strip()
+    if s in ["", "-", "nan", "None"]: return ""
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d %B %Y", "%Y/%m/%d"):
+        try: return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
+        except: continue
+    return s[:10]
+def to_num_excel(v):
+    if v is None: return 0
+    s = str(v).strip()
+    if s in ["", "-", "nan", "None"]: return 0
+    try: return float(s.replace(",", ""))
+    except: return 0
+def clean_excel(v):
+    if v is None: return ""
+    s = str(v).strip()
+    if s in ["nan", "None"]: return ""
+    if s == "-": return ""
+    return s
+
+def main():
+    root = tk.Tk()
+    root.title("برنامج ابواب - عطاء الوارث - بالدولار")
+    sw = root.winfo_screenwidth()
+    sh = root.winfo_screenheight()
+    root.geometry(f"{sw}x{sh-40}+0+0")
+    root.configure(bg="#f2f2f2")
+
+    canvas = tk.Canvas(root, bg="#f2f2f2")
+    vbar = tk.Scrollbar(root, orient="vertical", command=canvas.yview)
+    hbar = tk.Scrollbar(root, orient="horizontal", command=canvas.xview)
+    canvas.configure(yscrollcommand=vbar.set, xscrollcommand=hbar.set)
+    vbar.pack(side="right", fill="y")
+    hbar.pack(side="bottom", fill="x")
+    canvas.pack(side="left", fill="both", expand=True)
+    frame = tk.Frame(canvas, bg="#f2f2f2")
+    win_id = canvas.create_window((0,0), window=frame, anchor="nw")
+    def _resize_canvas(e):
+        try: canvas.itemconfig(win_id, width=e.width)
+        except: pass
+        canvas.configure(scrollregion=canvas.bbox("all"))
+    canvas.bind("<Configure>", _resize_canvas)
+    def on_cfg(e):
+        canvas.configure(scrollregion=canvas.bbox("all"))
+    frame.bind("<Configure>", on_cfg)
+    def on_wheel(e):
+        canvas.yview_scroll(int(-1*(e.delta/120)), "units")
+    canvas.bind_all("<MouseWheel>", on_wheel)
+    R = frame
+    R.grid_columnconfigure(0, weight=0, minsize=75)
+    for c in range(1, 7):
+        R.grid_columnconfigure(c, weight=0, minsize=85)
+    R.grid_columnconfigure(7, weight=1, minsize=380)
+
+    try: base_dir = os.path.dirname(os.path.abspath(__file__))
+    except: base_dir = os.getcwd()
+    wm_path = os.path.join(base_dir, "watermark.png")
+    wm_img_path = tk.StringVar(value=wm_path if os.path.exists(wm_path) else "")
+    wm_on = tk.BooleanVar(value=True)
+
+    include_doors = tk.BooleanVar(value=True)
+    include_jargouba = tk.BooleanVar(value=True)
+    include_kafarat = tk.BooleanVar(value=True)
+
+    top = tk.Frame(R, bg="#0a4d3f", pady=3)
+    top.grid(row=0, column=0, columnspan=8, sticky="ew")
+    def tbtn(txt, col, cmd, w=11):
+        tk.Button(top, text=txt, bg=col, fg="white", font=FONT_B, width=w, command=cmd).pack(side="right", padx=3)
+
+    pset = tk.Frame(R, bg="#e8f5e9", pady=2)
+    pset.grid(row=1, column=0, columnspan=8, sticky="ew")
+    tk.Label(pset, text="ترتيب الطباعة:", bg="#e8f5e9", font=FONT_B).pack(side="right", padx=4)
+    tk.Button(pset, text="🖨️ طباعة للعميل", bg="#2196F3", fg="white", font=FONT_B, command=lambda: show_invoice(mode="client")).pack(side="right", padx=4)
+    tk.Button(pset, text="🏭 طباعة للإنتاج", bg="#FF9800", fg="white", font=FONT_B, command=lambda: show_invoice(mode="production")).pack(side="right", padx=3)
+
+    groups = [
+    [("customer", "اسم العميل *"), ("order_date", "تاريخ الطلب")],
+    [("phone", "رقم الهاتف")],
+    [("governorate", "المحافظة")],
+    [("order_no", "رقم الطلب *")],
+    [("measure", "القياس"), ("doors_count", "عدد الابواب *"), ("price", "سعر الباب ($)")],
+    [("model", "الموديل")],
+    [("color", "اللون")],
+    [("jargouba_length", "طول الجرجوبة"), ("jargouba_count", "عدد الجراجيب"), ("jargouba_price", "سعر الجرجوبة ($)")],
+    [("kafarat_length", "طول الكفرات"), ("kafarat_count", "عدد الكفرات"), ("kafarat_price", "سعر الكفرات ($)")],
+    [("jargouba_width", "عرض الجرجوبة")],
+    [("lock_type", "نوع الكيلون")],
+    [("maliya", "المالية"), ("maliya_count", "عددها"), ("maliya_price", "سعرها")],
+    [("paid", "العربون"), ("paid_currency", "العملة"), ("exchange_rate", "الصرف")],
+    [("mfg_date", "ت.التصنيع")],
+    [("delivery_date", "ت.التسليم")],
+    [("receiver", "اسم المستلم")],
+    [("other_details", "تفاصيل أخرى")],
+    ]
+    fields = {}
+    combos = {}
+    combo_cats = ["model","color","lock_type","maliya","paid_currency"]
+    for idx, grp in enumerate(groups):
+        r = idx + 2
+        for j, (key, lab) in enumerate(grp):
+            label_col = 6 - (j*2)
+            entry_col = 5 - (j*2)
+            if len(grp) == 3:
+                lw, ew, wrap = 10, 9, 80
+                if key == "paid": lw, ew = 10, 10
+                if key == "paid_currency": lw, ew = 7, 6
+                if key == "exchange_rate": lw, ew = 7, 7
+                if key in ["price","jargouba_price","kafarat_price","maliya_price"]:
+                    lw, ew = 10, 9
+            else:
+                lw, ew, wrap = 12, 12, 110
+            tk.Label(R, text=lab, bg="#f2f2f2", font=FONT_B, width=lw, wraplength=wrap, anchor="e").grid(row=r, column=label_col, padx=1, pady=0, sticky="e")
+            if key in combo_cats:
+                cb = ttk.Combobox(R, width=ew, font=FONT, justify="right", values=get_opts(key))
+                cb.grid(row=r, column=entry_col, padx=1, pady=0, sticky="ew")
+                combos[key] = cb
+                fields[key] = cb
+            else:
+                e = tk.Entry(R, width=ew, font=FONT, justify="right")
+                e.grid(row=r, column=entry_col, padx=1, pady=0, sticky="ew")
+                fields[key] = e
+
+    for _k in ["doors_received","jargouba_received","kafarat_received","remaining_qty"]:
+        _e = tk.Entry(R, font=FONT, justify="right")
+        _e.insert(0, "0")
+        fields[_k] = _e
+
+    fields["mfg_date"].insert(0, str(date.today()))
+    fields["delivery_date"].insert(0, str(date.today()))
+    fields["order_date"].insert(0, str(date.today()))
+    try: fields["order_date"].config(state="readonly", bg="#e8e8e8")
+    except: pass
+    fields["maliya"].set("نعم")
+    fields["paid_currency"].set("د.ع")
+    fields["governorate"].insert(0, "كربلاء المقدسة")
+    fields["jargouba_length"].insert(0, "0"); fields["jargouba_count"].insert(0, "0")
+    fields["kafarat_length"].insert(0, "0"); fields["kafarat_count"].insert(0, "0")
+    fields["maliya_count"].insert(0, "0"); fields["maliya_price"].insert(0, "0")
+    fields["jargouba_price"].insert(0, "0"); fields["kafarat_price"].insert(0, "0")
+    fields["exchange_rate"].insert(0, get_setting("exchange_rate", "1500"))
+
+    rem_row = len(groups) + 2
+    tk.Label(R, text="المبلغ الكلي ($)", bg="#f2f2f2", font=FONT_B, fg="#006600", width=12).grid(row=rem_row, column=6, sticky="e", pady=0)
+    total_var = tk.StringVar(value="0")
+    tk.Entry(R, textvariable=total_var, width=12, font=FONT_B, justify="right", state="readonly", fg="#006600").grid(row=rem_row, column=5, pady=0)
+    tk.Label(R, text="العربون ($)", bg="#f2f2f2", font=FONT_B, fg="#006600", width=12).grid(row=rem_row+1, column=6, sticky="e", pady=0)
+    paid_usd_var = tk.StringVar(value="0")
+    tk.Entry(R, textvariable=paid_usd_var, width=12, font=FONT_B, justify="right", state="readonly", fg="#006600").grid(row=rem_row+1, column=5, pady=0)
+    tk.Label(R, text="الباقي ($)", bg="#f2f2f2", font=FONT_B, fg="#c00000", width=12).grid(row=rem_row+2, column=6, sticky="e", pady=0)
+    rem_var = tk.StringVar(value="0")
+    tk.Entry(R, textvariable=rem_var, width=12, font=FONT_B, justify="right", state="readonly", fg="#c00000").grid(row=rem_row+2, column=5, pady=0)
+    tk.Label(R, text="الباقي (د.ع)", bg="#f2f2f2", font=FONT_B, fg="#c00000", width=12).grid(row=rem_row+3, column=6, sticky="e", pady=0)
+    rem_iqd_var = tk.StringVar(value="0")
+    tk.Entry(R, textvariable=rem_iqd_var, width=12, font=FONT_B, justify="right", state="readonly", fg="#c00000").grid(row=rem_row+3, column=5, pady=0)
+
+    tk.Label(R, text="حالة الاستلام", bg="#f2f2f2", font=FONT_B, fg="#0a4d3f", width=12).grid(row=rem_row+4, column=6, sticky="e", pady=0)
+    status_var = tk.StringVar(value="قيد التصنيع")
+    status_label = tk.Label(R, textvariable=status_var, width=18, font=FONT_B, justify="center", bg="#fff3cd", relief="solid")
+    status_label.grid(row=rem_row+4, column=5, pady=0)
+
+    img_path_var = tk.StringVar(value="")
+    tk.Label(R, text="صورة الباب", bg="#f2f2f2", font=FONT_B).grid(row=rem_row+5, column=6, sticky="e", pady=0)
+    img_label = tk.Label(R, text="لا توجد صورة", bg="white", width=24, height=2, relief="solid", font=FONT)
+    img_label.grid(row=rem_row+5, column=5, padx=4, pady=0)
+    def choose_image():
+        p = filedialog.askopenfilename(title="اختر صورة الباب", filetypes=[("صور","*.jpg *.jpeg *.png *.bmp"),("كل الملفات","*.*")])
+        if p:
+            img_path_var.set(p)
+            img_label.config(text=os.path.basename(p))
+            try:
+                from PIL import Image, ImageTk
+                im = Image.open(p); im.thumbnail((180, 50))
+                ph = ImageTk.PhotoImage(im); img_label.config(image=ph, text=""); img_label.image = ph
+            except: pass
+    tk.Button(R, text="📷 اختر صورة الباب", bg="#009688", fg="white", font=FONT_B, command=choose_image).grid(row=rem_row+6, column=5, pady=0)
+    alert_label = tk.Label(R, text="لا توجد تنبيهات", bg="#d4edda", fg="#155724", font=FONT_B, width=55, pady=4)
+    alert_label.grid(row=2, column=7, padx=6, pady=2)
+
+    def is_fully_received(dn, jn, kn, dg, jg, kg):
+        total_needed = dn + jn + kn
+        if total_needed <= 0: return False
+        return dg >= dn and jg >= jn and kg >= kn
+
+    def update_status_and_remaining():
+        dn = _to_int(fields["doors_count"].get()); jn = _to_int(fields["jargouba_count"].get()); kn = _to_int(fields["kafarat_count"].get())
+        dg = _to_int(fields["doors_received"].get()); jg = _to_int(fields["jargouba_received"].get()); kg = _to_int(fields["kafarat_received"].get())
+        rem = (dn - dg) + (jn - jg) + (kn - kg)
+        if rem < 0: rem = 0
+        try:
+            fields["remaining_qty"].delete(0, tk.END); fields["remaining_qty"].insert(0, str(rem))
+        except: pass
+        if is_fully_received(dn, jn, kn, dg, jg, kg):
+            status_var.set("تم الاستلام - كلي ✅"); status_label.config(bg="#c8e6c9")
+        elif dg > 0 or jg > 0 or kg > 0:
+            status_var.set("تم الاستلام - جزئي"); status_label.config(bg="#fff9c4")
+        else:
+            status_var.set("قيد التصنيع"); status_label.config(bg="#fff3cd")
+        return rem
+
+    def toggle_maliya(*args):
+        if fields["maliya"].get().strip() == "لا":
+            for k in ["maliya_count", "maliya_price"]:
+                try: fields[k].config(state="normal")
+                except: pass
+                fields[k].delete(0, tk.END); fields[k].insert(0, "0"); fields[k].config(state="disabled", bg="#e0e0e0")
+        else:
+            for k in ["maliya_count", "maliya_price"]:
+                fields[k].config(state="normal", bg="white")
+        calc_total()
+
+    def toggle_currency(*args):
+        if fields["paid_currency"].get().strip() == "$":
+            fields["exchange_rate"].config(state="disabled", bg="#e0e0e0")
+        else:
+            fields["exchange_rate"].config(state="normal", bg="white")
+
+    def calc_total():
+        try:
+            p = _to_float(fields["price"].get()); n = _to_float(fields["doors_count"].get()) if include_doors.get() else 0
+            jp = _to_float(fields["jargouba_price"].get()); jn = _to_float(fields["jargouba_count"].get()) if include_jargouba.get() else 0
+            kp = _to_float(fields["kafarat_price"].get()); kn = _to_float(fields["kafarat_count"].get()) if include_kafarat.get() else 0
+            if fields["maliya"].get().strip() == "لا": mp = 0; mc = 0
+            else: mp = _to_float(fields["maliya_price"].get()); mc = _to_float(fields["maliya_count"].get())
+            paid_in = _to_float(fields["paid"].get()); rate = _to_float(fields["exchange_rate"].get() or 1500)
+            if rate == 0: rate = 1500
+            curr = fields["paid_currency"].get() or "د.ع"
+            tot_usd = (p * n) + (jp * jn) + (kp * kn) + (mp * mc)
+            if curr.strip() == "$": paid_usd = paid_in; paid_iqd = paid_in * rate
+            else: paid_usd = paid_in / rate; paid_iqd = paid_in
+            rem_usd = tot_usd - paid_usd; rem_iqd = rem_usd * rate
+            total_var.set(f"{tot_usd:.2f}"); paid_usd_var.set(f"{paid_usd:.2f}"); rem_var.set(f"{rem_usd:.2f}"); rem_iqd_var.set(f"{int(rem_iqd):,}")
+            update_status_and_remaining()
+            return tot_usd, paid_iqd, paid_usd, rem_usd, rem_iqd, rate
+        except:
+            total_var.set("0"); paid_usd_var.set("0"); rem_var.set("0"); rem_iqd_var.set("0")
+            return 0, 0, 0, 0, 0, 1500
+    def calc(*args):
+        calc_total()
+        try: set_setting("exchange_rate", fields["exchange_rate"].get())
+        except: pass
+
+    def _toggle_item():
+        if include_doors.get():
+            for kk in ["doors_count","price","measure"]:
+                fields[kk].config(state="normal", bg="white")
+        else:
+            for kk in ["doors_count","price","measure"]:
+                try: fields[kk].config(state="normal")
+                except: pass
+                fields[kk].delete(0, tk.END)
+                if kk in ["doors_count","price"]: fields[kk].insert(0, "0")
+                fields[kk].config(state="disabled", bg="#e0e0e0")
+        if include_jargouba.get():
+            for kk in ["jargouba_count","jargouba_price","jargouba_length","jargouba_width"]:
+                fields[kk].config(state="normal", bg="white")
+        else:
+            for kk in ["jargouba_count","jargouba_price","jargouba_length","jargouba_width"]:
+                try: fields[kk].config(state="normal")
+                except: pass
+                fields[kk].delete(0, tk.END); fields[kk].insert(0, "0")
+                fields[kk].config(state="disabled", bg="#e0e0e0")
+        if include_kafarat.get():
+            for kk in ["kafarat_count","kafarat_price","kafarat_length"]:
+                fields[kk].config(state="normal", bg="white")
+        else:
+            for kk in ["kafarat_count","kafarat_price","kafarat_length"]:
+                try: fields[kk].config(state="normal")
+                except: pass
+                fields[kk].delete(0, tk.END); fields[kk].insert(0, "0")
+                fields[kk].config(state="disabled", bg="#e0e0e0")
+        calc_total()
+
+    def on_combo_change(*args):
+        toggle_maliya()
+        toggle_currency()
+        calc()
+
+    for k in ["maliya","price","doors_count","paid","exchange_rate","paid_currency","maliya_price","maliya_count","doors_received","jargouba_received","kafarat_received","jargouba_count","kafarat_count","jargouba_price","kafarat_price"]:
+        fields[k].bind("<KeyRelease>", calc)
+        if k in combos:
+            fields[k].bind("<<ComboboxSelected>>", on_combo_change, add="+")
+
+    cols = ("order_no","customer","doors_count","jargouba_count","kafarat_count","doors_received","jargouba_received","remaining_qty","delivery_date","receiver","remaining","alert")
+    tree = ttk.Treeview(R, columns=cols, show="headings", height=12)
+    heads = {"order_no":"رقم الطلب","customer":"العميل","doors_count":"عدد الابواب","jargouba_count":"عدد الجراجيب","kafarat_count":"عدد الكفرات","doors_received":"ابواب مستلمة","jargouba_received":"جراجيب مستلمة","remaining_qty":"المتبقي عدد","delivery_date":"ت.التسليم","receiver":"المستلم","remaining":"الباقي $","alert":"التنبيه / الحالة"}
+    for c in cols:
+        tree.heading(c, text=heads[c]); tree.column(c, width=80, anchor="center")
+    tree.column("alert", width=120); tree.column("customer", width=100)
+    tree.grid(row=3, column=7, rowspan=25, padx=6, pady=2, sticky="nsew")
+    tree.tag_configure("green", background="#c8e6c9"); tree.tag_configure("yellow", background="#fff9c4"); tree.tag_configure("red", background="#ffcdd2")
+    tree.tag_configure("soon", background="#fff3cd"); tree.tag_configure("late", background="#f8d7da"); tree.tag_configure("ok", background="white")
+
+    def parse_date(s):
+        s = str(s).strip()
+        for fmt in ("%Y-%m-%d","%d/%m/%Y","%Y/%m/%d","%d-%m-%Y"):
+            try: return datetime.strptime(s, fmt).date()
+            except: continue
+        return None
+    def check_alerts(show_popup=True):
+        today = date.today()
+        cur.execute("SELECT order_no,customer,delivery_date,doors_count,jargouba_count,kafarat_count,doors_received,jargouba_received,kafarat_received FROM orders")
+        soon=[]; late=[]; amap={}
+        for ono, cust, dele, dc, jc, kc, dg, jg, kg in cur.fetchall():
+            if is_fully_received(_to_int(dc), _to_int(jc), _to_int(kc), _to_int(dg), _to_int(jg), _to_int(kg)):
+                amap[str(ono)] = ("تم الاستلام ✅", "green"); continue
+            d = parse_date(dele)
+            if not d: continue
+            diff = (d - today).days
+            if 0 <= diff <= 4:
+                txt = "التسليم اليوم!" if diff==0 else "باقي يوم واحد" if diff==1 else f"باقي {diff} ايام"
+                soon.append(f"{ono} - {cust} - {txt}"); amap[str(ono)] = (txt, "yellow")
+            elif diff <= -2:
+                txt = f"متاخر {-diff} ايام!"; late.append(f"{ono} - {cust} - {txt}"); amap[str(ono)] = (txt, "red")
+            elif diff == -1:
+                txt = "متاخر يوم واحد"; soon.append(f"{ono} - {cust} - {txt}"); amap[str(ono)] = (txt, "yellow")
+        if late: alert_label.config(text=f"عندك {len(late)} متاخر و {len(soon)} قريب", bg="#f8d7da", fg="#721c24")
+        elif soon: alert_label.config(text=f"عندك {len(soon)} قريب التسليم", bg="#fff3cd", fg="#856404")
+        else: alert_label.config(text="لا توجد تنبيهات - كلشي تمام", bg="#d4edda", fg="#155724")
+        if show_popup and (soon or late):
+            win = tk.Toplevel(root); win.title("تنبيهات التسليم"); win.geometry("650x450")
+            tk.Label(win, text="تنبيهات التسليم", font=FONT_H).pack(pady=10)
+            t = tk.Text(win, font=FONT, width=65, height=15); t.pack(padx=15, pady=5)
+            if late: t.insert("end", "متاخرة:\n"); t.insert("end", "\n".join(late) + "\n\n")
+            if soon: t.insert("end", "قريبة:\n"); t.insert("end", "\n".join(soon))
+            t.config(state="disabled")
+            tk.Button(win, text="تم", bg="#2196F3", fg="white", font=FONT_B, width=20, command=win.destroy).pack(pady=10)
+        return amap
+    def get_vals():
+        calc_total()
+        d = {}
+        for k, v in fields.items():
+            try: d[k] = v.get()
+            except: d[k] = ""
+        d["image_path"] = img_path_var.get()
+        if not d.get("order_date"): d["order_date"] = str(date.today())
+        return d
+    def clear():
+        for e in fields.values():
+            try: e.config(state="normal")
+            except: pass
+            e.delete(0, tk.END)
+        fields["mfg_date"].insert(0, str(date.today())); fields["delivery_date"].insert(0, str(date.today()))
+        fields["order_date"].insert(0, str(date.today()))
+        try: fields["order_date"].config(state="readonly", bg="#e8e8e8")
+        except: pass
+        fields["maliya"].set("نعم"); fields["paid_currency"].set("د.ع")
+        fields["governorate"].insert(0, "كربلاء المقدسة")
+        fields["jargouba_length"].insert(0, "0"); fields["jargouba_count"].insert(0, "0")
+        fields["kafarat_length"].insert(0, "0"); fields["kafarat_count"].insert(0, "0")
+        fields["maliya_count"].insert(0, "0"); fields["maliya_price"].insert(0, "0")
+        fields["jargouba_price"].insert(0, "0"); fields["kafarat_price"].insert(0, "0")
+        fields["exchange_rate"].insert(0, get_setting("exchange_rate", "1500"))
+        fields["doors_received"].insert(0, "0"); fields["jargouba_received"].insert(0, "0"); fields["kafarat_received"].insert(0, "0"); fields["remaining_qty"].insert(0, "0")
+        img_path_var.set(""); img_label.config(image="", text="لا توجد صورة")
+        total_var.set("0"); paid_usd_var.set("0"); rem_var.set("0"); rem_iqd_var.set("0")
+        include_doors.set(True); include_jargouba.set(True); include_kafarat.set(True)
+        _toggle_item()
+        toggle_maliya(); toggle_currency(); update_status_and_remaining()
+
+    def build_filter(search="", month="", year=""):
+        conds = []
+        params = []
+        if search:
+            conds.append("(order_no = ? OR customer LIKE ? OR phone LIKE ?)")
+            params += [search, f"%{search}%", f"%{search}%"]
+        if month:
+            m = month.strip()
+            if len(m) == 2 and m.isdigit():
+                m = f"{date.today().year}-{m}"
+            m = m.replace("/", "-")
+            conds.append("(order_date LIKE ? OR mfg_date LIKE ?)")
+            params += [f"{m}%", f"{m}%"]
+        if year:
+            y = year.strip()
+            conds.append("(order_date LIKE ? OR mfg_date LIKE ?)")
+            params += [f"{y}%", f"{y}%"]
+        where = " WHERE " + " AND ".join(conds) if conds else ""
+        return where, params
+
+    def refresh(search="", month="", year=""):
+        for r in tree.get_children(): tree.delete(r)
+        alerts = check_alerts(show_popup=False)
+        where, params = build_filter(search, month, year)
+        q = f"SELECT order_no,customer,doors_count,jargouba_count,kafarat_count,doors_received,jargouba_received,kafarat_received,delivery_date,receiver,remaining FROM orders{where} ORDER BY order_date DESC, id DESC"
+        cur.execute(q, params)
+        for row in cur.fetchall():
+            ono, cust, dc, jc, kc, dg, jg, kg, dele, recv, rem_usd = row
+            dn=_to_int(dc); jn=_to_int(jc); kn=_to_int(kc); dgot=_to_int(dg); jgot=_to_int(jg); kgot=_to_int(kg)
+            rem_qty = (dn-dgot)+(jn-jgot)+(kn-kgot)
+            if rem_qty < 0: rem_qty = 0
+            atxt, tag = alerts.get(str(ono), ("-", "ok"))
+            if is_fully_received(dn, jn, kn, dgot, jgot, kgot):
+                tag = "green"; atxt = "تم الاستلام ✅"
+            elif tag == "ok":
+                if rem_qty > 0: tag = "yellow"; atxt = f"متبقي {rem_qty}"
+                else: tag = "green"; atxt = "تم ✅"
+            tree.insert("", "end", values=(ono, cust, dn, jn, kn, dgot, jgot, rem_qty, dele, recv, rem_usd, atxt), tags=(tag,))
+
+    DB_KEYS = ["id","order_no","customer","phone","governorate","doors_count","measure","model","color","jargouba_length","jargouba_count","kafarat_length","kafarat_count","jargouba_width","lock_type","maliya","maliya_count","maliya_price","price","paid","paid_currency","exchange_rate","mfg_date","delivery_date","receiver","other_details","remaining","image_path","order_date","doors_received","jargouba_received","kafarat_received","jargouba_price","kafarat_price"]
+    def fill_fields(row):
+        row = list(row) + [""] * (len(DB_KEYS) - len(row))
+        for k, val in zip(DB_KEYS[1:], row[1:]):
+            if k in fields:
+                try: fields[k].config(state="normal")
+                except: pass
+                fields[k].delete(0, tk.END); fields[k].insert(0, str(val if val not in [None,""] else ("0" if k in ["doors_received","jargouba_received","kafarat_received","jargouba_price","kafarat_price"] else "")))
+        if not fields["order_date"].get():
+            fields["order_date"].delete(0, tk.END); fields["order_date"].insert(0, str(date.today()))
+        try: fields["order_date"].config(state="readonly", bg="#e8e8e8")
+        except: pass
+        img_path_var.set(row[DB_KEYS.index("image_path")] or "")
+        img_label.config(text=os.path.basename(row[DB_KEYS.index("image_path")]) if row[DB_KEYS.index("image_path")] else "لا توجد صورة")
+        include_doors.set(_to_int(fields["doors_count"].get()) > 0)
+        include_jargouba.set(_to_int(fields["jargouba_count"].get()) > 0)
+        include_kafarat.set(_to_int(fields["kafarat_count"].get()) > 0)
+        if not include_doors.get() and not include_jargouba.get() and not include_kafarat.get():
+            include_doors.set(True); include_jargouba.set(True); include_kafarat.set(True)
+        _toggle_item()
+        toggle_maliya(); toggle_currency(); calc_total()
+    def save():
+        v = get_vals()
+        v['order_date'] = parse_excel_date(v.get('order_date'))
+        v['delivery_date'] = parse_excel_date(v.get('delivery_date'))
+        v['mfg_date'] = parse_excel_date(v.get('mfg_date'))
+        if not v["order_no"] or not v["customer"]:
+            messagebox.showwarning("تنبيه", "رقم الطلب واسم العميل مطلوبين"); return
+        try:
+            tot_usd, paid_iqd, paid_usd, rem_usd, rem_iqd, rate = calc_total()
+            price = _to_float(v["price"])
+            mc_val = "0" if v["maliya"].strip() == "لا" else v["maliya_count"]
+            mp_val = 0 if v["maliya"].strip() == "لا" else _to_float(v["maliya_price"])
+            cur.execute("INSERT INTO orders (order_no,customer,phone,governorate,doors_count,measure,model,color,jargouba_length,jargouba_count,kafarat_length,kafarat_count,jargouba_width,lock_type,maliya,maliya_count,maliya_price,price,paid,paid_currency,exchange_rate,mfg_date,delivery_date,receiver,other_details,remaining,image_path,order_date,doors_received,jargouba_received,kafarat_received,jargouba_price,kafarat_price) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (v["order_no"], v["customer"], v["phone"], v["governorate"], v["doors_count"], v["measure"], v["model"], v["color"], v["jargouba_length"], v["jargouba_count"], v["kafarat_length"], v["kafarat_count"], v["jargouba_width"], v["lock_type"], v["maliya"], mc_val, mp_val, price, _to_float(v["paid"]), v["paid_currency"], rate, v["mfg_date"], v["delivery_date"], v["receiver"], v["other_details"], rem_usd, v["image_path"], v["order_date"], v["doors_received"], v["jargouba_received"], v["kafarat_received"], _to_float(v["jargouba_price"]), _to_float(v["kafarat_price"])))
+            conn.commit(); messagebox.showinfo("تم", "تم حفظ الطلب"); refresh()
+        except sqlite3.IntegrityError:
+            if messagebox.askyesno("موجود", "رقم موجود، تحديث؟"): update()
+        except Exception as e: messagebox.showerror("خطأ حفظ", str(e))
+    def update():
+        v = get_vals()
+        v['order_date'] = parse_excel_date(v.get('order_date'))
+        v['delivery_date'] = parse_excel_date(v.get('delivery_date'))
+        v['mfg_date'] = parse_excel_date(v.get('mfg_date'))
+        tot_usd, paid_iqd, paid_usd, rem_usd, rem_iqd, rate = calc_total()
+        price = _to_float(v["price"])
+        mc_val = "0" if v["maliya"].strip() == "لا" else v["maliya_count"]
+        mp_val = 0 if v["maliya"].strip() == "لا" else _to_float(v["maliya_price"])
+        cur.execute("UPDATE orders SET customer=?,phone=?,governorate=?,doors_count=?,measure=?,model=?,color=?,jargouba_length=?,jargouba_count=?,kafarat_length=?,kafarat_count=?,jargouba_width=?,lock_type=?,maliya=?,maliya_count=?,maliya_price=?,price=?,paid=?,paid_currency=?,exchange_rate=?,mfg_date=?,delivery_date=?,receiver=?,other_details=?,remaining=?,image_path=?,order_date=?,doors_received=?,jargouba_received=?,kafarat_received=?,jargouba_price=?,kafarat_price=? WHERE order_no=?",
+        (v["customer"], v["phone"], v["governorate"], v["doors_count"], v["measure"], v["model"], v["color"], v["jargouba_length"], v["jargouba_count"], v["kafarat_length"], v["kafarat_count"], v["jargouba_width"], v["lock_type"], v["maliya"], mc_val, mp_val, price, _to_float(v["paid"]), v["paid_currency"], rate, v["mfg_date"], v["delivery_date"], v["receiver"], v["other_details"], rem_usd, v["image_path"], v["order_date"], v["doors_received"], v["jargouba_received"], v["kafarat_received"], _to_float(v["jargouba_price"]), _to_float(v["kafarat_price"]), v["order_no"]))
+        conn.commit(); messagebox.showinfo("تم", "تم التحديث"); refresh()
+    def delete():
+        no = fields["order_no"].get()
+        if messagebox.askyesno("حذف", f"تحذف الطلب {no} ؟"):
+            cur.execute("DELETE FROM orders WHERE order_no=?", (no,)); conn.commit(); refresh(); clear()
+    def open_options_editor():
+        win = tk.Toplevel(root); win.title("تعديل القوائم"); win.geometry("600x550")
+        tk.Label(win, text="تعديل القوائم", font=FONT_H).pack(pady=10)
+        cat_names = {"model":"الموديل","color":"اللون","lock_type":"نوع الكيلون","maliya":"المالية","paid_currency":"عملة العربون"}
+        cat_var = tk.StringVar(value="model")
+        cat_cb = ttk.Combobox(win, textvariable=cat_var, width=30, font=FONT, justify="right", values=list(cat_names.keys())); cat_cb.pack(pady=5)
+        lst = tk.Listbox(win, width=45, font=FONT, justify="right"); lst.pack(pady=5)
+        def load_list():
+            lst.delete(0, tk.END)
+            for v in get_opts(cat_var.get()): lst.insert(tk.END, v)
+        cat_cb.bind("<<ComboboxSelected>>", lambda e: load_list()); load_list()
+        entry = tk.Entry(win, width=35, font=FONT, justify="right"); entry.pack(pady=8)
+        def add_val():
+            v = entry.get().strip()
+            if not v: return
+            cur.execute("INSERT INTO dropdown_options (cat,val) VALUES (?,?)", (cat_var.get(), v)); conn.commit()
+            combos[cat_var.get()]["values"] = get_opts(cat_var.get()); load_list(); entry.delete(0, tk.END)
+        def del_val():
+            sel = lst.curselection()
+            if not sel: return
+            v = lst.get(sel[0]); cur.execute("DELETE FROM dropdown_options WHERE cat=? AND val=?", (cat_var.get(), v)); conn.commit()
+            combos[cat_var.get()]["values"] = get_opts(cat_var.get()); load_list()
+        tk.Button(win, text="اضافة قيمة جديدة", bg="#4CAF50", fg="white", font=FONT_B, command=add_val).pack(pady=3)
+        tk.Button(win, text="حذف المحدد", bg="#F44336", fg="white", font=FONT_B, command=del_val).pack(pady=3)
+        tk.Button(win, text="اغلاق", bg="#607D8B", fg="white", font=FONT_B, command=win.destroy).pack(pady=10)
+
+    def open_stats():
+        win = tk.Toplevel(root); win.title("احصائيات - سحب العميل + قياسات + الوان"); win.geometry("1100x750")
+        tk.Label(win, text="احصائيات العميل والانتاج ($)", font=FONT_H).pack(pady=8)
+        f = tk.Frame(win); f.pack(pady=5)
+        tk.Label(f, text="اسم العميل:", font=FONT_B).pack(side="right", padx=4)
+        cust_entry = tk.Entry(f, width=20, font=FONT, justify="right"); cust_entry.pack(side="right", padx=2)
+        tk.Label(f, text="الشهر (2026-12):", font=FONT_B).pack(side="right", padx=4)
+        month_entry = tk.Entry(f, width=10, font=FONT, justify="center"); month_entry.pack(side="right", padx=2)
+        tk.Label(f, text="السنة (2026):", font=FONT_B).pack(side="right", padx=4)
+        year_entry = tk.Entry(f, width=8, font=FONT, justify="center"); year_entry.pack(side="right", padx=2)
+        tk.Label(f, text="اذا تركت الشهر والسنة فارغة = كل الفترة", font=FONT, fg="#666").pack(side="right", padx=6)
+        summary_var = tk.StringVar(value="")
+        tk.Label(win, textvariable=summary_var, font=FONT_B, fg="#0a4d3f", justify="right").pack(pady=6)
+        tk.Label(win, text="1) ملخص سحب العملاء", font=FONT_B, anchor="e").pack(anchor="e", padx=10)
+        cols2 = ("customer","invoices","doors","total","paid","remaining","pending")
+        t2 = ttk.Treeview(win, columns=cols2, show="headings", height=6)
+        h2 = {"customer":"العميل","invoices":"عدد الفواتير","doors":"عدد الابواب","total":"المبلغ الكلي $","paid":"المدفوع $","remaining":"المتبقي $","pending":"طلبات متبقية"}
+        for c in cols2: t2.heading(c, text=h2[c]); t2.column(c, width=140, anchor="center")
+        t2.pack(padx=10, pady=4, fill="x")
+        tk.Label(win, text="2) القياسات المطلوبة (كم باب من كل قياس)", font=FONT_B, anchor="e").pack(anchor="e", padx=10)
+        cols3 = ("measure","doors","total_value","invoices")
+        t3 = ttk.Treeview(win, columns=cols3, show="headings", height=6)
+        h3 = {"measure":"القياس","doors":"عدد الابواب","total_value":"قيمة الابواب $","invoices":"عدد الفواتير"}
+        for c in cols3: t3.heading(c, text=h3[c]); t3.column(c, width=180, anchor="center")
+        t3.pack(padx=10, pady=4, fill="x")
+        tk.Label(win, text="3) اللون + الموديل سوية (كم باب من كل تركيبة)", font=FONT_B, anchor="e").pack(anchor="e", padx=10)
+        cols4 = ("model","color","doors","total_value")
+        t4 = ttk.Treeview(win, columns=cols4, show="headings", height=8)
+        h4 = {"model":"الموديل","color":"اللون","doors":"العدد","total_value":"القيمة $"}
+        for c in cols4: t4.heading(c, text=h4[c]); t4.column(c, width=200, anchor="center")
+        t4.pack(padx=10, pady=4, fill="x")
+        def load_stats():
+            for r in t2.get_children(): t2.delete(r)
+            for r in t3.get_children(): t3.delete(r)
+            for r in t4.get_children(): t4.delete(r)
+            cust = cust_entry.get().strip()
+            m = month_entry.get().strip().replace("/", "-")
+            y = year_entry.get().strip()
+            conds = []; params = []
+            if cust:
+                conds.append("customer LIKE ?"); params.append(f"%{cust}%")
+            if m:
+                if len(m) == 2 and m.isdigit(): m = f"{date.today().year}-{m}"
+                conds.append("(order_date LIKE ? OR mfg_date LIKE ?)"); params += [f"{m}%", f"{m}%"]
+            if y:
+                conds.append("(order_date LIKE ? OR mfg_date LIKE ?)"); params += [f"{y}%", f"{y}%"]
+            where = " WHERE " + " AND ".join(conds) if conds else ""
+            cur.execute(f"SELECT customer,doors_count,measure,model,color,price,paid,paid_currency,exchange_rate,maliya_price,maliya_count,maliya,jargouba_price,kafarat_price,jargouba_count,kafarat_count FROM orders{where}", params)
+            rows = cur.fetchall()
+            if not rows:
+                summary_var.set("لا توجد نتائج لهذا البحث"); return
+            agg = {}; meas_agg = {}; color_model_agg = {}
+            total_doors_all = 0; total_val_all = 0; total_paid_all = 0
+            for cust2, dc, meas, mod, col, price, paid, curr, rate, mp, mc, mal, jp, kp, jc2, kc2 in rows:
+                n = _to_float(dc); pr = _to_float(price); pd = _to_float(paid)
+                if str(mal).strip() == "لا": mpp=0; mcc=0
+                else: mpp=_to_float(mp); mcc=_to_float(mc)
+                rt = _to_float(rate or 1500)
+                if rt == 0: rt = 1500
+                tot = (pr * n) + (_to_float(jp)*_to_float(jc2)) + (_to_float(kp)*_to_float(kc2)) + (mpp * mcc); paid_usd = pd if str(curr).strip()=="$" else pd/rt; rem2 = tot - paid_usd
+                total_doors_all += n; total_val_all += tot; total_paid_all += paid_usd
+                if cust2 not in agg: agg[cust2] = [0, 0, 0, 0, 0, 0]
+                agg[cust2][0] += 1; agg[cust2][1] += n; agg[cust2][2] += tot; agg[cust2][3] += paid_usd; agg[cust2][4] += rem2
+                if rem2 > 0.01: agg[cust2][5] += 1
+                key_m = str(meas or "بدون قياس").strip() or "بدون قياس"
+                if key_m not in meas_agg: meas_agg[key_m] = [0, 0, 0]
+                meas_agg[key_m][0] += n; meas_agg[key_m][1] += pr*n; meas_agg[key_m][2] += 1
+                key_c = str(col or "بدون لون").strip() or "بدون لون"
+                key_mod = str(mod or "بدون موديل").strip() or "بدون موديل"
+                key_cm = (key_mod, key_c)
+                if key_cm not in color_model_agg: color_model_agg[key_cm] = [0, 0]
+                color_model_agg[key_cm][0] += n; color_model_agg[key_cm][1] += pr*n
+            for cust2, v in agg.items(): t2.insert("", "end", values=(cust2, v[0], int(v[1]), f"{v[2]:.2f}", f"{v[3]:.2f}", f"{v[4]:.2f}", v[5]))
+            for k2, v in sorted(meas_agg.items(), key=lambda x: -x[1][0]): t3.insert("", "end", values=(k2, int(v[0]), f"{v[1]:.2f}", v[2]))
+            for (mod_k, col_k), v in sorted(color_model_agg.items(), key=lambda x: -x[1][0]):
+                t4.insert("", "end", values=(mod_k, col_k, int(v[0]), f"{v[1]:.2f}"))
+            period = f"شهر {m}" if m else f"سنة {y}" if y else "كل الفترة"
+            who = f"العميل: {cust}" if cust else "كل العملاء"
+            summary_var.set(f"{who} | {period} | فواتير: {len(rows)} | ابواب: {int(total_doors_all)} | القيمة: {total_val_all:.2f}$ | المدفوع: {total_paid_all:.2f}$ | الباقي: {total_val_all-total_paid_all:.2f}$")
+        tk.Button(win, text="🔍 عرض الاحصائية", bg="#2196F3", fg="white", font=FONT_B, command=load_stats).pack(pady=5)
+        # زر طباعة الاحصائيات - داخل النافذة القديمة
+        def print_stats_now():
+            d2 = [t2.item(i)["values"] for i in t2.get_children()]
+            d3 = [t3.item(i)["values"] for i in t3.get_children()]
+            d4 = [t4.item(i)["values"] for i in t4.get_children()]
+            # بناء الجداول بشكل صحيح - كل صف هو قائمة مرتبة
+            rows2 = ""
+            for r in d2:
+                # r = [العميل, فواتير, ابواب, كلي, مدفوع, باقي, متبقية]
+                rows2 += f"<tr><td>{r[0]}</td><td>{r[1]}</td><td>{r[2]}</td><td>{r[3]}</td><td>{r[4]}</td><td>{r[5]}</td><td>{r[6]}</td></tr>"
+            rows3 = ""
+            for r in d3:
+                # r = [القياس, ابواب, قيمة, فواتير]
+                rows3 += f"<tr><td>{r[0]}</td><td>{r[1]}</td><td>{r[2]}</td><td>{r[3]}</td></tr>"
+            rows4 = ""
+            for r in d4:
+                # r = [الموديل, اللون, عدد, قيمة]
+                rows4 += f"<tr><td>{r[0]}</td><td>{r[1]}</td><td>{r[2]}</td><td>{r[3]}</td></tr>"
+            html = f"""
+            <html dir="rtl"><head><meta charset="utf-8"><title>تقرير الاحصائيات</title>
+            <style>
+            body{{font-family:'Times New Roman'; margin:20px; background:#fff;}}
+            h2{{text-align:center; color:#0a4d3f;}}
+            .summary{{text-align:center; font-size:18px; font-weight:bold; border:2px solid #0a4d3f; padding:10px; margin:15px 0; background:#e8f5e9;}}
+            h3{{color:#0a4d3f; border-bottom:2px solid #0a4d3f; padding-bottom:5px;}}
+            table{{width:100%; border-collapse:collapse; margin-bottom:20px;}}
+            th{{background:#0a4d3f; color:white; padding:8px; border:1px solid #000; font-size:16px;}}
+            td{{padding:7px; border:1px solid #000; text-align:center; font-size:16px; font-weight:bold;}}
+            tr:nth-child(even) td{{background:#f2f2f2;}}
+            @media print{{ button{{display:none;}} }}
+            </style></head><body>
+            <h2>تقرير الاحصائيات - عطاء الوارث</h2>
+            <div class="summary">{summary_var.get()}</div>
+            <h3>1) سحب العملاء</h3>
+            <table><tr><th>العميل</th><th>عدد الفواتير</th><th>عدد الابواب</th><th>المبلغ الكلي $</th><th>المدفوع $</th><th>المتبقي $</th><th>طلبات متبقية</th></tr>{rows2}</table>
+            <h3>2) القياسات المطلوبة</h3>
+            <table><tr><th>القياس</th><th>عدد الابواب</th><th>قيمة الابواب $</th><th>عدد الفواتير</th></tr>{rows3}</table>
+            <h3>3) اللون + الموديل</h3>
+            <table><tr><th>الموديل</th><th>اللون</th><th>العدد</th><th>القيمة $</th></tr>{rows4}</table>
+            <center><button onclick="window.print()" style="font-size:18px; padding:10px 30px; background:#2196F3; color:white; border:none; cursor:pointer;">طباعة</button></center>
+            </body></html>
+            """
+            import tempfile as tf
+            ff = tf.NamedTemporaryFile(delete=False, suffix=".html", mode="w", encoding="utf-8")
+            ff.write(html); ff.close()
+            webbrowser.open(ff.name)
+        tk.Button(win, text="🖨️ طباعة الاحصائيات", bg="#0a4d3f", fg="white", font=FONT_B, command=print_stats_now).pack(pady=5)
+        load_stats()
+
+    def search_invoice():
+        q = search_entry.get().strip()
+        m = month_entry.get().strip()
+        y = year_entry.get().strip()
+        if not q and not m and not y:
+            q = fields["order_no"].get().strip() or fields["customer"].get().strip()
+        if not q and not m and not y:
+            messagebox.showwarning("بحث", "اكتب اسم العميل او رقم الفاتورة، او حدد شهر / سنة"); return
+        if q:
+            cur.execute("SELECT * FROM orders WHERE order_no=?", (q,))
+            row_exact = cur.fetchone()
+            if row_exact:
+                refresh(q, m, y)
+                fill_fields(row_exact)
+                show_invoice(row_exact, mode="client")
+                return
+        refresh(q, m, y)
+        kids = tree.get_children()
+        if len(kids) == 1:
+            vals = tree.item(kids[0])["values"]
+            cur.execute("SELECT * FROM orders WHERE order_no=?", (vals[0],))
+            r = cur.fetchone()
+            if r: fill_fields(r)
+        elif len(kids) == 0:
+            messagebox.showinfo("بحث", "لا توجد نتائج لهذا البحث")
+        else:
+            messagebox.showinfo("بحث", f"وجدت {len(kids)} طلب - شوف الجدول على اليمين")
+
+    def on_select(event):
+        sel = tree.selection()
+        if not sel: return
+        vals = tree.item(sel[0])["values"]
+        cur.execute("SELECT * FROM orders WHERE order_no=?", (vals[0],))
+        row = cur.fetchone()
+        if row: fill_fields(row)
+    tree.bind("<<TreeviewSelect>>", on_select)
+    def edit_received_popup(event):
+        sel = tree.selection()
+        if not sel: return
+        vals = tree.item(sel[0])["values"]
+        win = tk.Toplevel(root); win.title(f"ادخال المستلم - طلب {vals[0]}")
+        win.geometry("460x420")
+        tk.Label(win, text=f"الطلب: {vals[0]} - {vals[1]}", font=FONT_H).pack(pady=8)
+        tk.Label(win, text=f"المطلوب: ابواب {vals[2]} - جراجيب {vals[3]} - كفرات {vals[4]}", font=FONT_B).pack()
+        tk.Label(win, text="عدد الابواب المستلمة", font=FONT_B).pack(pady=4)
+        e1 = tk.Entry(win, font=FONT, justify="center"); e1.pack(); e1.insert(0, str(vals[5]))
+        tk.Label(win, text="عدد الجراجيب المستلمة", font=FONT_B).pack(pady=4)
+        e2 = tk.Entry(win, font=FONT, justify="center"); e2.pack(); e2.insert(0, str(vals[6]))
+        cur.execute("SELECT kafarat_received FROM orders WHERE order_no=?", (vals[0],))
+        kr = cur.fetchone()
+        tk.Label(win, text="عدد الكفرات المستلمة", font=FONT_B).pack(pady=4)
+        e3 = tk.Entry(win, font=FONT, justify="center"); e3.pack(); e3.insert(0, str(kr[0] if kr and kr[0] else "0"))
+        def save_received():
+            cur.execute("UPDATE orders SET doors_received=?, jargouba_received=?, kafarat_received=? WHERE order_no=?", (e1.get(), e2.get(), e3.get(), vals[0]))
+            conn.commit(); win.destroy(); refresh()
+            messagebox.showinfo("تم", "تم تحديث المستلم - الجدول راح يتلون وحده")
+        tk.Button(win, text="💾 حفظ الاستلام", bg="#4CAF50", fg="white", font=FONT_B, width=20, command=save_received).pack(pady=12)
+    tree.bind("<Double-1>", edit_received_popup)
+    def show_invoice(row=None, mode="client"):
+        if row is None:
+            v = get_vals()
+            if not v["order_no"]: messagebox.showwarning("فاتورة", "اختر طلب اولا"); return
+            tot_usd, paid_iqd, paid_usd, rem_usd, rem_iqd, rate = calc_total()
+            row = (0, v["order_no"], v["customer"], v["phone"], v["governorate"], v["doors_count"], v["measure"], v["model"], v["color"], v["jargouba_length"], v["jargouba_count"], v["kafarat_length"], v["kafarat_count"], v["jargouba_width"], v["lock_type"], v["maliya"], v["maliya_count"], _to_float(v["maliya_price"]), _to_float(v["price"]), _to_float(v["paid"]), v["paid_currency"], rate, v["mfg_date"], v["delivery_date"], v["receiver"], v["other_details"], rem_usd, v["image_path"], v["order_date"], v["doors_received"], v["jargouba_received"], v["kafarat_received"], _to_float(v["jargouba_price"]), _to_float(v["kafarat_price"]))
+        row = list(row) + [""] * (len(DB_KEYS) - len(row))
+        d = dict(zip(DB_KEYS, row))
+        ono = d["order_no"]; cust = d["customer"]; phone = d["phone"]; gov = d["governorate"]; dc = d["doors_count"]; meas = d["measure"]; mod = d["model"]; col = d["color"]; jl = d["jargouba_length"]; jcount = d["jargouba_count"]; kf = d["kafarat_length"]; kcount = d["kafarat_count"]; jw = d["jargouba_width"]; lock = d["lock_type"]; mal = d["maliya"]; mcount = d["maliya_count"] if str(mal).strip() != "لا" else "0"; mprice = d["maliya_price"] if str(mal).strip() != "لا" else 0; price = d["price"]; paid_in = d["paid"]; curr = d["paid_currency"] or "د.ع"; rate = d["exchange_rate"] or 1500; mfg = d["mfg_date"]; dele = d["delivery_date"]; recv = d["receiver"]; other = d["other_details"]; rem_usd = d["remaining"] or 0; img = d["image_path"] or ""
+        jp = d["jargouba_price"] or 0; kp = d["kafarat_price"] or 0
+        order_date = d["order_date"] or mfg or str(date.today())
+        dg = _to_int(d["doors_received"]); jg = _to_int(d["jargouba_received"]); kg = _to_int(d["kafarat_received"])
+        rem_qty = (_to_int(dc)-dg)+(_to_int(jcount)-jg)+(_to_int(kcount)-kg)
+        if rem_qty < 0: rem_qty = 0
+        status_txt = "تم الاستلام - كلي ✅" if rem_qty == 0 and (_to_int(dc)+_to_int(jcount)+_to_int(kcount) > 0) else f"المتبقي: {rem_qty} - جزئي" if rem_qty>0 else "قيد التصنيع"
+        dn_int = _to_int(dc); jn_int = _to_int(jcount); kn_int = _to_int(kcount)
+        has_doors = dn_int > 0; has_jargouba = jn_int > 0; has_kafarat = kn_int > 0
+        if has_doors and has_jargouba and has_kafarat: order_type_txt = "ابواب مع جراجيب وكفرات"
+        elif has_doors and has_jargouba: order_type_txt = "ابواب مع جراجيب"
+        elif has_doors and has_kafarat: order_type_txt = "ابواب مع كفرات"
+        elif has_doors: order_type_txt = "ابواب فقط"
+        elif has_jargouba and has_kafarat: order_type_txt = "جرجوبة مع كفرات"
+        elif has_jargouba: order_type_txt = "جرجوبة فقط"
+        elif has_kafarat: order_type_txt = "كفرات فقط"
+        else: order_type_txt = "طلب"
+        center_title = order_type_txt
+        doors_meas_txt = meas if has_doors else "-"
+        doors_count_txt = dc if has_doors else "-"
+        jargouba_len_txt = jl if has_jargouba else "-"
+        jargouba_cnt_txt = jcount if has_jargouba else "-"
+        kafarat_len_txt = kf if has_kafarat else "-"
+        kafarat_cnt_txt = kcount if has_kafarat else "-"
+        jargouba_width_txt = jw if has_jargouba else "-"
+        try:
+            n = _to_float(dc); mpp = _to_float(mprice); mcc = _to_float(mcount)
+            tot_usd = _to_float(price) * n + _to_float(jp)*_to_float(jcount) + _to_float(kp)*_to_float(kcount) + mpp * mcc; rt = _to_float(rate or 1500)
+            if str(curr).strip() == "$": paid_usd = _to_float(paid_in); paid_iqd = paid_usd * rt
+            else: paid_iqd = _to_float(paid_in); paid_usd = paid_iqd / rt
+            rem_iqd = _to_float(rem_usd or 0) * rt
+        except: tot_usd = price; paid_usd = 0; paid_iqd = paid_in; rem_iqd = 0; rt = 1500
+        wm_img = wm_img_path.get()
+        wm_html = ""
+        if wm_on.get() and wm_img and os.path.exists(wm_img):
+            wm_b64 = img_to_base64(wm_img)
+            if wm_b64: wm_html = f'<img src="{wm_b64}" class="watermark-img">'
+        if img and os.path.exists(img):
+            b64 = img_to_base64(img)
+            img_tag = f'<img src="{b64}" style="width:100%; height:460px; object-fit:contain; display:block;">'
+        else:
+            img_tag = '<div style="height:460px; display:flex; align-items:center; justify-content:center; color:#999;">لا توجد صورة</div>'
+        header_b64 = ""
+        for hname in ["header.png", "header.jpg", "header.jpeg", "header.JPG", "header.PNG"]:
+            full = os.path.join(base_dir, hname)
+            if os.path.exists(full):
+                header_b64 = img_to_base64(full); break
+            if os.path.exists(hname):
+                header_b64 = img_to_base64(hname); break
+        if header_b64: header_html = f'''<div class="header"><img src="{header_b64}" class="header-img"></div>'''
+        else: header_html = f'''<div class="header" style="height:60px; border:2px dashed red; text-align:center; padding:15px; color:red; font-weight:bold;">⚠️ ما لگيت header.png يم البرنامج</div>'''
+        if mode == "client":
+            title2 = "نسخة العميل - مع الاسعار"
+            finance = f"""<div class="finance">سعر الباب: {price}$ &nbsp; | &nbsp; سعر الجرجوبة: {jp}$ &nbsp; | &nbsp; سعر الكفرات: {kp}$ &nbsp; | &nbsp; المالية: {mcount} × {mprice}$ = {_to_float(mcount)*_to_float(mprice):.2f}$ &nbsp; | &nbsp; المبلغ الكلي: {tot_usd:.2f}$ &nbsp; | &nbsp; سعر الصرف: {rt:,.0f} د.ع<br>العربون: {paid_iqd:,.0f} د.ع = {paid_usd:.2f}$ (عملة العربون: {curr}) &nbsp; | &nbsp; الباقي: {rem_usd:.2f}$ = {rem_iqd:,.0f} د.ع<br>حالة الاستلام: {status_txt} &nbsp; | &nbsp; المستلم: ابواب {dg} - جراجيب {jg} - كفرات {kg} &nbsp; | &nbsp; المتبقي عدد: {rem_qty}</div>"""
+        else:
+            title2 = "نسخة الانتاج - بدون اسعار"
+            finance = f"""<div class="finance">حالة الاستلام: {status_txt} &nbsp; | &nbsp; المستلم: ابواب {dg} - جراجيب {jg} - كفرات {kg} &nbsp; | &nbsp; المتبقي عدد: {rem_qty}</div>"""
+        html = f"""
+        <html dir="rtl"><head><meta charset="utf-8"><title>فاتورة {ono} - {title2}</title>
+        <style>
+        @page{{size:A4; margin:0;}} body{{font-family:{FONT_PRINT}; margin:0; background:#fff; font-size:14pt;}}
+        .page{{max-width:820px; margin:auto; position:relative; background:#fff; overflow:hidden; min-height:1020px; padding-top:2mm; padding-bottom:0; box-sizing:border-box;}}
+        .watermark-img{{position:absolute; top:0; left:0; width:100%; height:100%; object-fit:cover; opacity:0.15; z-index:0; pointer-events:none;}}
+        .content{{position:relative; z-index:1;}} .header{{position:relative; width:calc(100% - 4mm); height:auto; overflow:hidden; background:#fff; margin:0 2mm 0 2mm;}} .header-img{{width:100%; height:auto; object-fit:contain; display:block;}}
+        .top-info{{display:flex; justify-content:space-between; align-items:flex-start; padding:18px 25px 0 25px;}} .right-info{{font-size:17px; font-weight:bold; line-height:1.6; text-align:right; font-family:{FONT_PRINT};}}
+        .center-box{{background:linear-gradient(to bottom,#eaf6ff,#a8d8f0); border:1px solid #7fb8d8; border-radius:18px; padding:8px 22px; text-align:center; font-size:20px; font-weight:bold; font-family:{FONT_PRINT}; margin-top:8px;}}
+        .left-col{{display:flex; flex-direction:column; align-items:center; gap:8px;}} .left-info-box{{border:2px solid #000; border-radius:10px; padding:12px 14px; font-size:18px; font-weight:bold; line-height:1.9; text-align:center; background:#fff; font-family:{FONT_PRINT}; min-width:210px;}} .left-info-box .num{{font-size:20px;}}
+        table.main{{width:calc(100% - 50px); margin:12px 25px 0 25px; border-collapse:collapse;}} table.main th, table.main td{{border:1px solid #000; padding:12px; text-align:center; font-size:18px; font-weight:bold; font-family:{FONT_PRINT};}}
+        .img-cell{{width:33%; padding:0; vertical-align:top;}} .receiver-under-img{{margin-top:6px; padding:6px; border:1px solid #000; font-size:16px; font-weight:bold; text-align:center; background:#fff;}}
+        .finance{{margin:12px 25px; border:1px solid #000; padding:8px; font-size:16px; font-weight:bold; line-height:1.7; font-family:{FONT_PRINT};}} .other{{padding:10px 25px 10px 25px; color:#d60000; font-weight:bold; font-size:18px; text-align:right; min-height:70px; border-bottom:none; margin:0 25px;}}
+        @media print{{ body{{ -webkit-print-color-adjust:exact; print-color-adjust:exact; }} .page{{ min-height:1020px; }} button{{ display:none; }} br{{ display:none; }} }}
+        </style></head><body><div class="page">{wm_html}<div class="content">{header_html}
+        <div class="top-info"><div class="right-info"><div>اسم العميل : {cust}</div><div>الهاتف : {phone}</div><div>المحافظة : {gov}</div><div>نوع الطلب : {order_type_txt}</div></div><div class="center-box">{center_title}</div><div class="left-col"><div class="left-info-box"><div class="num">العدد : {ono}</div><div>تاريخ الطلب : {order_date}</div><div>تاريخ التسليم : {dele}</div></div></div></div>
+        <table class="main"><tr><th>المحتوى</th><th>القياس</th><th>العدد</th><th>صورة</th></tr><tr><td>ابعاد الباب</td><td>{doors_meas_txt}</td><td>{doors_count_txt}</td><td rowspan="8" class="img-cell">{img_tag}<div class="receiver-under-img">اسم المستلم : {recv}</div></td></tr><tr><td>طول الجرجوبة</td><td>{jargouba_len_txt}</td><td>{jargouba_cnt_txt}</td></tr><tr><td>طول الكفرات</td><td>{kafarat_len_txt}</td><td>{kafarat_cnt_txt}</td></tr><tr><td>عرض الجرجوبة</td><td>{jargouba_width_txt}</td><td>-</td></tr><tr><td>الموديل</td><td>{mod}</td><td>-</td></tr><tr><td>اللون</td><td>{col}</td><td>-</td></tr><tr><td>نوع الكيلون</td><td>{lock}</td><td>-</td></tr><tr><td>المالية</td><td>{mal}</td><td>{mcount}</td></tr></table>
+        {finance}<div class="other">تفاصيل أخرى : {other}</div><br><center><button onclick="window.print()">طباعة</button></center></div></div></body></html>
+        """
+        path = f"invoice_{ono}_{mode}.html"
+        with open(path, "w", encoding="utf-8") as f: f.write(html)
+        webbrowser.open(os.path.abspath(path))
+
+
+    # ===== IMPORT / EXPORT + طباعة احصائيات =====
+    def export_to_excel():
+        try:
+            cur.execute("SELECT * FROM orders ORDER BY order_date, id")
+            rows = cur.fetchall()
+            wb = Workbook(); ws = wb.active; ws.title = "ورقة1"
+            ws.append(["", "اسم العميل","العنوان","رقم الهاتف","رقم الطلب","تاريخ الطلب","تفاصيل الأبواب","","","","تفاصيل الجراجيب","","","","تفاصيل الكفرات","","","اللون","السعر الإجمالي","العربون","سعر الصرف","المتبقي","تاريخ التسليم","اسم المستلم","صوره الباب"])
+            ws.append(["", "","","","","","قياس الأبواب","عدد الأبواب","الموديل","السعر($)","طول الجرجوب","عرض جرجوبة","عدد الجراجيب","سعر الجرجوبة","طول الكفرات","عدد الكفرات","سعر الكفرات","","","","","","","",""])
+            for i, r in enumerate(rows, start=1):
+                d = dict(zip(DB_KEYS, list(r) + [""]*(len(DB_KEYS)-len(r))))
+                tot = _to_float(d.get("price"))*_to_float(d.get("doors_count")) + _to_float(d.get("jargouba_price"))*_to_float(d.get("jargouba_count")) + _to_float(d.get("kafarat_price"))*_to_float(d.get("kafarat_count"))
+                rem = tot - _to_float(d.get("paid"))
+                ws.append([i, d.get("customer"), d.get("governorate"), d.get("phone"), d.get("order_no"), parse_excel_date(d.get("order_date")),
+                    d.get("measure"), d.get("doors_count"), d.get("model"), d.get("price"),
+                    d.get("jargouba_length"), d.get("jargouba_width"), d.get("jargouba_count"), d.get("jargouba_price"),
+                    d.get("kafarat_length"), d.get("kafarat_count"), d.get("kafarat_price"),
+                    d.get("color"), tot, d.get("paid"), d.get("exchange_rate"), rem,
+                    parse_excel_date(d.get("delivery_date")), d.get("receiver"), ""])
+            path = filedialog.asksaveasfilename(defaultextension=".xlsx", filetypes=[("Excel","*.xlsx")], initialfile="orders.xlsx")
+            if path:
+                wb.save(path); messagebox.showinfo("تم", f"تم تصدير {len(rows)} طلب")
+        except Exception as e: messagebox.showerror("خطأ", str(e))
+    def import_from_excel():
+        try:
+            path = filedialog.askopenfilename(filetypes=[("Excel","*.xlsx *.xls")])
+            if not path: return
+            wb = load_workbook(path, data_only=True); ws = wb.active
+            added = updated = skipped = 0
+            for row in ws.iter_rows(min_row=3, values_only=True):
+                if len(row) < 24: row = list(row) + [""]*(24-len(row))
+                order_no = clean_excel(row[4])
+                if not order_no:
+                    skipped += 1; continue
+                cust = clean_excel(row[1]); gov = clean_excel(row[2]); phone = clean_excel(row[3])
+                order_date = parse_excel_date(row[5]); measure = clean_excel(row[6]); dc = str(to_num_excel(row[7]))
+                model = clean_excel(row[8]); price = to_num_excel(row[9])
+                jl = str(to_num_excel(row[10])); jw = str(to_num_excel(row[11])); jc = str(to_num_excel(row[12])); jp = to_num_excel(row[13])
+                kf = str(to_num_excel(row[14])); kc = str(to_num_excel(row[15])); kp = to_num_excel(row[16])
+                color = clean_excel(row[17]); paid = to_num_excel(row[19]); rate = to_num_excel(row[20]) or 1500
+                dele = parse_excel_date(row[22]); recv = clean_excel(row[23])
+                tot_usd = price*_to_float(dc) + jp*_to_float(jc) + kp*_to_float(kc)
+                rem_usd = tot_usd - paid
+                exists = cur.execute("SELECT id FROM orders WHERE order_no=?", (order_no,)).fetchone()
+                if exists:
+                    cur.execute("UPDATE orders SET customer=?,governorate=?,phone=?,order_date=?,measure=?,doors_count=?,model=?,price=?,jargouba_length=?,jargouba_width=?,jargouba_count=?,jargouba_price=?,kafarat_length=?,kafarat_count=?,kafarat_price=?,color=?,paid=?,exchange_rate=?,delivery_date=?,receiver=?,remaining=?,mfg_date=? WHERE order_no=?",
+                        (cust, gov, phone, order_date, measure, dc, model, price, jl, jw, jc, jp, kf, kc, kp, color, paid, rate, dele, recv, rem_usd, order_date, order_no))
+                    updated += 1
+                else:
+                    cur.execute("INSERT INTO orders (order_no,customer,phone,governorate,doors_count,measure,model,color,jargouba_length,jargouba_count,kafarat_length,kafarat_count,jargouba_width,lock_type,maliya,maliya_count,maliya_price,price,paid,paid_currency,exchange_rate,mfg_date,delivery_date,receiver,other_details,remaining,image_path,order_date,doors_received,jargouba_received,kafarat_received,jargouba_price,kafarat_price) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (order_no, cust, phone, gov, dc, measure, model, color, jl, jc, kf, kc, jw, "", "نعم", "0", 0, price, paid, "د.ع", rate, order_date, dele, recv, "", rem_usd, "", order_date, "0", "0", "0", jp, kp))
+                    added += 1
+            conn.commit(); refresh()
+            messagebox.showinfo("تم", f"تم اضافة {added} جديد\nتم تحديث {updated} موجود\nتم تخطي {skipped} فارغ")
+        except Exception as e: messagebox.showerror("خطأ بالاستيراد", str(e))
+    def print_stats_window(summary_text, t2_data, t3_data, t4_data):
+        win = tk.Toplevel(root); win.title("طباعة الاحصائيات"); win.geometry("600x600")
+        txt2 = f"تقرير الاحصائيات\n==================\n{summary_text}\n\n--- سحب العملاء ---\n"
+        for r in t2_data: txt2 += f"{r}\n"
+        txt2 += "\n--- القياسات ---\n"
+        for r in t3_data: txt2 += f"{r}\n"
+        txt2 += "\n--- اللون + الموديل ---\n"
+        for r in t4_data: txt2 += f"{r}\n"
+        t = tk.Text(win, font=FONT, width=70, height=25); t.pack(padx=10, pady=10); t.insert("1.0", txt2)
+        def do_print():
+            html = f"<html dir='rtl'><body style='font-family:Times New Roman; font-size:16px'><pre>{txt2}</pre><script>window.print()</script></body></html>"
+            ff = tempfile.NamedTemporaryFile(delete=False, suffix=".html", mode="w", encoding="utf-8"); ff.write(html); ff.close(); webbrowser.open(ff.name)
+        tk.Button(win, text="🖨️ طباعة", bg="#2196F3", fg="white", font=FONT_B, command=do_print).pack(pady=10)
+
+    btn_bar = tk.Frame(R, bg="#f2f2f2")
+    btn_bar.grid(row=rem_row+7, column=1, columnspan=6, pady=2, sticky="ew")
+    tk.Button(btn_bar, text="💾 حفظ", bg="#4CAF50", fg="white", font=FONT_B, width=12, command=save).pack(side="right", padx=3)
+    tk.Button(btn_bar, text="✏️ تحديث", bg="#FF9800", fg="white", font=FONT_B, width=10, command=update).pack(side="right", padx=3)
+    tk.Button(btn_bar, text="🗑️ حذف", bg="#F44336", fg="white", font=FONT_B, width=10, command=delete).pack(side="right", padx=3)
+    tk.Button(btn_bar, text="🧹 اضافة", bg="#9E9E9E", fg="white", font=FONT_B, width=10, command=clear).pack(side="right", padx=3)
+
+    # الشريط العلوي - سطر واحد: البحث -> الازرار -> القطع بجانب عرض الكل -> زر البحث
+    tk.Label(top, text="🔍 بحث:", bg="#0a4d3f", fg="white", font=FONT_B).pack(side="right", padx=4)
+    search_entry = tk.Entry(top, width=16, font=FONT, justify="center")
+    search_entry.pack(side="right", padx=2)
+    search_entry.bind("<Return>", lambda e: search_invoice())
+    tk.Label(top, text="شهر:", bg="#0a4d3f", fg="white", font=FONT_B).pack(side="right", padx=2)
+    month_entry = tk.Entry(top, width=8, font=FONT, justify="center")
+    month_entry.pack(side="right", padx=2)
+    tk.Label(top, text="سنة:", bg="#0a4d3f", fg="white", font=FONT_B).pack(side="right", padx=2)
+    year_entry = tk.Entry(top, width=6, font=FONT, justify="center")
+    year_entry.pack(side="right", padx=2)
+    def clear_search():
+        search_entry.delete(0, tk.END); month_entry.delete(0, tk.END); year_entry.delete(0, tk.END); refresh()
+    tk.Button(top, text="❌ مسح البحث", bg="#607D8B", fg="white", font=FONT_B, width=9, command=clear_search).pack(side="right", padx=2)
+    tbtn("📥 استيراد Excel", "#4CAF50", import_from_excel, 12)
+    tbtn("📤 تصدير Excel", "#FF9800", export_to_excel, 12)
+    tbtn("📊 احصائيات", "#009688", open_stats, 10)
+    tbtn("⚙️ تعديل القوائم", "#795548", open_options_editor, 10)
+    tbtn("🔔 فحص التنبيهات", "#FFC107", lambda: check_alerts(True), 10)
+    tbtn("📋 عرض الكل", "#607D8B", lambda: refresh(), 9)
+    # القطع بجانب عرض الكل مباشرة
+    tk.Label(top, text="القطع:", bg="#0a4d3f", fg="white", font=FONT_B).pack(side="right", padx=6)
+    tk.Checkbutton(top, text="ابواب", variable=include_doors, bg="#0a4d3f", fg="white", selectcolor="#0a4d3f", activebackground="#0a4d3f", activeforeground="white", font=FONT_B, command=_toggle_item).pack(side="right", padx=2)
+    tk.Checkbutton(top, text="جرجوبة", variable=include_jargouba, bg="#0a4d3f", fg="white", selectcolor="#0a4d3f", activebackground="#0a4d3f", activeforeground="white", font=FONT_B, command=_toggle_item).pack(side="right", padx=2)
+    tk.Checkbutton(top, text="كفرات", variable=include_kafarat, bg="#0a4d3f", fg="white", selectcolor="#0a4d3f", activebackground="#0a4d3f", activeforeground="white", font=FONT_B, command=_toggle_item).pack(side="right", padx=2)
+    tk.Button(top, text="🔍 بحث", bg="#2196F3", fg="white", font=FONT_B, width=8, command=search_invoice).pack(side="right", padx=6)
+    refresh(); toggle_maliya(); toggle_currency()
+    # جسر الاضافات - لا تمسحه، كل التحديثات الجاية تجي من addons.py
+    try:
+        import addons
+        addons.load_addons(root, refresh)
+    except Exception as e:
+        print("addons:", e)
+    root.after(800, lambda: check_alerts(True))
+    root.mainloop()
+
+if __name__ == "__main__":
+    try: main()
+    except Exception:
+        err = traceback.format_exc(); print(err)
+        try:
+            r = tk.Tk(); r.withdraw(); messagebox.showerror("خطأ بالبرنامج", err)
+        except: pass
