@@ -1,5 +1,5 @@
 """
-برنامج ابواب - عطاء الوارث - بالدولار
+شركه عطاء الوارث - مصنع الابواب - برنامج الفواتير
 الواجهة الحديثة بـ PyQt6 (Python 3.11 - RTL) مربوطة مباشرة بقاعدة البيانات doors.db الحالية
 مع الحفاظ الكامل على جميع الجداول، القوائم، الإحصائيات، الفواتير (header.png / watermark.png)،
 واستيراد/تصدير Excel (.xlsx).
@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import base64
 import gzip
 import hashlib
@@ -27,9 +28,8 @@ import webbrowser
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Optional
-
-from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, Qt, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QImage, QPixmap
+from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QRect, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
@@ -55,6 +55,8 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QSplitter,
+    QStyle,
+    QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -71,10 +73,33 @@ try:
 except ImportError:
     HAS_OPENPYXL = False
 
-try:
-    BASE_DIR = Path(__file__).resolve().parent
-except Exception:
-    BASE_DIR = Path(os.getcwd())
+if getattr(sys, "frozen", False):
+    BASE_DIR = Path(sys.executable).resolve().parent
+    BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
+else:
+    try:
+        BASE_DIR = Path(__file__).resolve().parent
+    except Exception:
+        BASE_DIR = Path(os.getcwd())
+    BUNDLE_DIR = BASE_DIR
+
+
+def resource_path(filename: str) -> Path:
+    p_local = BASE_DIR / filename
+    if p_local.exists():
+        return p_local
+    p_bundle = BUNDLE_DIR / filename
+    if p_bundle.exists():
+        return p_bundle
+    return p_local
+
+
+def find_app_logo() -> Optional[Path]:
+    for fname in ("logo.ico", "logo.png"):
+        p = resource_path(fname)
+        if p.exists():
+            return p
+    return None
 
 _CWD_DB = Path(os.getcwd()) / "doors.db"
 DB_FILE = BASE_DIR / "doors.db" if (BASE_DIR / "doors.db").exists() or not _CWD_DB.exists() else _CWD_DB
@@ -162,7 +187,26 @@ def default_perms_for_role(role: str) -> dict[str, bool]:
         allowed = {"orders_view", "production", "delivery", "production_stock", "alerts", "print_prod", "stats"}
         return {k: (k in allowed) for k, _ in PERM_ITEMS}
     return {k: (k in {"orders_view", "alerts"}) for k, _ in PERM_ITEMS}
+def validate_delivery(order_qty, made_qty, delivered_qty, name):
+    # التصنيع مفتوح - ما نفحصه
+    # التسليم فقط: لازم <= الطلب و <= التصنيع
+    try:
+        order_qty = int(order_qty or 0)
+        made_qty = int(made_qty or 0)
+        delivered_qty = int(delivered_qty or 0)
+    except:
+        return True
+    if delivered_qty > order_qty:
+        raise ValueError(f"تسليم {name} ({delivered_qty}) أكبر من الطلب ({order_qty}) - مرفوض")
+    if delivered_qty > made_qty:
+        raise ValueError(f"تسليم {name} ({delivered_qty}) أكبر من التصنيع ({made_qty}) - شلون تسلم شي ما مصنعه؟")
+    return True
 
+def validate_all_deliveries(order_data: dict):
+    # order_data هو قاموس الطلب
+    validate_delivery(order_data.get("doors_count"), order_data.get("doors_made"), order_data.get("doors_received"), "الأبواب")
+    validate_delivery(order_data.get("jargouba_count"), order_data.get("jargouba_made"), order_data.get("jargouba_received"), "الجارجوبة")
+    validate_delivery(order_data.get("kafarat_count"), order_data.get("kafarat_made"), order_data.get("kafarat_received"), "الكفرات")
 
 def now_iso_utc() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -170,9 +214,8 @@ def now_iso_utc() -> str:
 
 def hash_password_pbkdf2(password: str, salt_hex: Optional[str] = None) -> tuple[str, str]:
     salt_b = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
-    digest = hashlib.pbkdf2_hmac("sha256", str(password).encode("utf-8"), salt_b, 120_000)
-    return digest.hex(), salt_b.hex()
-
+    digest = hashlib.sha256(salt_b + str(password).encode("utf-8")).hexdigest()
+    return digest, salt_b.hex()
 
 def verify_password_pbkdf2(password: str, stored_hash: str, salt_hex: str) -> bool:
     if not stored_hash or not salt_hex:
@@ -348,6 +391,20 @@ DEFAULT_BOM_RULES: list[tuple[str, str, str, str, float]] = [
     ("imported", "large", "خشب جام", "m3", 0.025),
 ]
 
+DEFAULT_TRIM_BOM_RULES: list[tuple[str, str, str, float, float]] = [
+    # (sync_uid, trim_type, calc_mode, max_length_cm [0 = open-ended / meter], veneer_qty)
+    ("trim-jar-set-210", "jarjooba", "set", 210.0, 2.0),
+    ("trim-jar-set-240", "jarjooba", "set", 240.0, 2.0),
+    ("trim-jar-set-270", "jarjooba", "set", 270.0, 2.5),
+    ("trim-jar-set-open", "jarjooba", "set", 0.0, 3.0),
+    ("trim-cov-set-230", "covers", "set", 230.0, 3.0),
+    ("trim-cov-set-250", "covers", "set", 250.0, 3.25),
+    ("trim-cov-set-300", "covers", "set", 300.0, 3.8),
+    ("trim-cov-set-open", "covers", "set", 0.0, 4.0),
+    ("trim-jar-meter", "jarjooba", "meter", 0.0, 0.4),
+    ("trim-cov-meter", "covers", "meter", 0.0, 0.3),
+]
+
 _ARABIC_DIGITS_MAP = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
 
@@ -357,7 +414,16 @@ def normalize_digits(raw: str) -> str:
 
 def is_cnc_model(model: str) -> bool:
     s = normalize_digits(str(model or "").strip())
-    return bool(re.search(r"cnc-[0-9A-Za-z\u0600-\u06FF]", s, re.IGNORECASE))
+    return bool(re.search(r"cnc-(?:[hl]-)?[0-9A-Za-z\u0600-\u06FF]", s, re.IGNORECASE))
+
+
+def cnc_model_bracket(model: str) -> str:
+    s = normalize_digits(str(model or "").strip()).upper()
+    if re.search(r"(?:^|[\s_-])CNC-H(?:-|$)", s):
+        return "large"
+    if re.search(r"(?:^|[\s_-])CNC-L(?:-|$)", s):
+        return "small"
+    return ""
 
 
 def parse_door_height(measure: str) -> float:
@@ -399,7 +465,7 @@ def extract_edge_band_name(item_name: str) -> str:
 
 
 def format_edge_band_item_name(edge_name: str) -> str:
-    e = str(edge_name or "").strip()
+    e = re.sub(r"\s+", " ", str(edge_name or "").strip())
     if not e:
         return "شريط الحافة"
     if re.match(r"^شريط(?:\s|$|-)", e, re.IGNORECASE):
@@ -759,6 +825,26 @@ class LegacyDoorsDB:
             "updated_at TEXT DEFAULT '')"
         )
         self.cur.execute(
+            "CREATE TABLE IF NOT EXISTS cnc_models ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "name TEXT UNIQUE NOT NULL,"
+            "size_bracket TEXT NOT NULL DEFAULT 'large',"
+            "default_veneer TEXT NOT NULL DEFAULT '',"
+            "image_path TEXT DEFAULT '',"
+            "notes TEXT DEFAULT '',"
+            "updated_at TEXT DEFAULT '')"
+        )
+        self.cur.execute(
+            "CREATE TABLE IF NOT EXISTS trim_bom_rules ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "trim_type TEXT NOT NULL,"
+            "calc_mode TEXT NOT NULL,"
+            "max_length_cm REAL DEFAULT 0,"
+            "veneer_qty REAL DEFAULT 0,"
+            "sync_uid TEXT DEFAULT '',"
+            "updated_at TEXT DEFAULT '')"
+        )
+        self.cur.execute(
             "CREATE TABLE IF NOT EXISTS sync_tombstones ("
             "kind TEXT NOT NULL,"
             "key TEXT NOT NULL,"
@@ -807,10 +893,19 @@ class LegacyDoorsDB:
                     "INSERT INTO bom_rules (door_type, size_bracket, item_name, unit, qty_per_door) VALUES (?,?,?,?,?)",
                     (dt, sb, nm, unit, q),
                 )
+        self.cur.execute("SELECT COUNT(*) FROM trim_bom_rules")
+        if (self.cur.fetchone() or [0])[0] == 0:
+            for suid, ttype, cmode, mlen, vqty in DEFAULT_TRIM_BOM_RULES:
+                self.cur.execute(
+                    "INSERT INTO trim_bom_rules (trim_type, calc_mode, max_length_cm, veneer_qty, sync_uid, updated_at) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (ttype, cmode, mlen, vqty, suid, ""),
+                )
         self.conn.commit()
+        self._migrate_edge_links_to_veneers()
 
         defaults = {
-            "model": ["CNC-01", "CNC-02", "XING-01", "AGI-001", "موديل كلاسيك", "موديل تركي"],
+            "model": ["CNC-H-01", "CNC-L-01", "CNC-01", "CNC-02", "XING-01", "AGI-001", "موديل كلاسيك", "موديل تركي"],
             "color": ["جوزي غامق", "سنديان طبيعي", "أبيض لؤلؤي", "رمادي فحمي", "بني محروق", "أسود مطفي"],
             "lock_type": ["كيلون نوع 1", "كيلون نوع 2", "كيلون تركي", "بدون"],
             "maliya": ["نعم", "لا"],
@@ -1037,9 +1132,16 @@ class LegacyDoorsDB:
         k_s = str(key or "").strip()
         if not k_s:
             return
+        new_ts = str(ts or now_iso_utc())
+        row = self.cur.execute(
+            "SELECT deleted_at FROM sync_tombstones WHERE kind=? AND key=?",
+            (str(kind), k_s),
+        ).fetchone()
+        if row and str(row[0] or "") >= new_ts:
+            return
         self.cur.execute(
             "INSERT OR REPLACE INTO sync_tombstones (kind, key, deleted_at) VALUES (?,?,?)",
-            (str(kind), k_s, ts or now_iso_utc()),
+            (str(kind), k_s, new_ts),
         )
 
     def clear_tombstone(self, kind: str, key: str) -> None:
@@ -1051,7 +1153,9 @@ class LegacyDoorsDB:
         out: dict[str, dict[str, str]] = {
             "orders": {},
             "warehouseItems": {},
+            "cncModels": {},
             "bomRules": {},
+            "trimBomRules": {},
             "productionStock": {},
             "users": {},
             "subLogs": {},
@@ -1349,6 +1453,336 @@ class LegacyDoorsDB:
                 return str(nm)
         return None
 
+    def _migrate_edge_links_to_veneers(self) -> int:
+        self.cur.execute(
+            "SELECT name, COALESCE(category,''), COALESCE(item_kind,''), COALESCE(default_veneer,'') FROM warehouse_items"
+        )
+        rows = self.cur.fetchall()
+        now_ts = now_iso_utc()
+        migrated = 0
+        for nm, db_cat, db_kind, dven in rows:
+            if resolve_item_kind(str(nm), str(db_cat), str(db_kind)) != "edge_band":
+                continue
+            dv_s = str(dven or "").strip()
+            if not dv_s:
+                continue
+            ven_match = self.find_veneer_item_by_color(dv_s)
+            if ven_match and not str(ven_match[1] or "").strip():
+                edge_short = extract_edge_band_name(str(nm))
+                self.cur.execute(
+                    "UPDATE warehouse_items SET default_edge_band=?, updated_at=? WHERE name=?",
+                    (edge_short, now_ts, ven_match[0]),
+                )
+                migrated += 1
+        if migrated:
+            self.conn.commit()
+        return migrated
+
+    def find_veneers_linked_to_edge_band(self, edge_name: str) -> list[str]:
+        raw = str(edge_name or "").strip()
+        clean = extract_edge_band_name(raw).lower()
+        if not clean:
+            return []
+        self.cur.execute(
+            "SELECT name, COALESCE(category,''), COALESCE(item_kind,''), COALESCE(default_edge_band,'') "
+            "FROM warehouse_items ORDER BY name"
+        )
+        out: list[str] = []
+        for nm, db_cat, db_kind, dedge in self.cur.fetchall():
+            if resolve_item_kind(str(nm), str(db_cat), str(db_kind)) != "veneer":
+                continue
+            de_s = str(dedge or "").strip()
+            if not de_s:
+                continue
+            if de_s.lower() == raw.lower() or extract_edge_band_name(de_s).lower() == clean:
+                color_lbl = extract_veneer_color_name(str(nm))
+                if color_lbl and color_lbl not in out:
+                    out.append(color_lbl)
+        return out
+
+    def find_edge_band_by_veneer(self, veneer_or_color: str) -> Optional[str]:
+        ven_match = self.find_veneer_item_by_color(str(veneer_or_color or "").strip())
+        if not ven_match or not str(ven_match[1] or "").strip():
+            return None
+        dedge = str(ven_match[1]).strip()
+        return self.find_edge_band_item(dedge) or format_edge_band_item_name(dedge)
+
+    def get_cnc_models(self, bracket: Optional[str] = None) -> list[tuple]:
+        if bracket in ("large", "small"):
+            self.cur.execute(
+                "SELECT name, COALESCE(size_bracket,'large'), COALESCE(default_veneer,''), "
+                "COALESCE(image_path,''), COALESCE(notes,''), COALESCE(updated_at,'') "
+                "FROM cnc_models WHERE size_bracket=? ORDER BY name",
+                (bracket,),
+            )
+        else:
+            self.cur.execute(
+                "SELECT name, COALESCE(size_bracket,'large'), COALESCE(default_veneer,''), "
+                "COALESCE(image_path,''), COALESCE(notes,''), COALESCE(updated_at,'') "
+                "FROM cnc_models ORDER BY size_bracket DESC, name"
+            )
+        return self.cur.fetchall()
+
+    def get_cnc_model_names_for_bracket(self, bracket: str) -> list[str]:
+        br = "large" if bracket == "large" else "small"
+        return [str(r[0]) for r in self.get_cnc_models(br) if str(r[0] or "").strip()]
+
+    def find_cnc_model(self, model: str, bracket: Optional[str] = None) -> Optional[tuple[str, str, str, str]]:
+        m_raw = str(model or "").strip().lower()
+        if not m_raw:
+            return None
+        rows = self.cur.execute(
+            "SELECT name, COALESCE(size_bracket,'large'), COALESCE(default_veneer,''), COALESCE(image_path,'') "
+            "FROM cnc_models"
+        ).fetchall()
+        fallback = None
+        for nm, br, dven, img_p in rows:
+            if str(nm or "").strip().lower() == m_raw:
+                rec = (str(nm), str(br or "large"), str(dven or ""), str(img_p or ""))
+                if not bracket or rec[1] == bracket:
+                    return rec
+                fallback = rec
+        return fallback
+
+    def is_cnc_order_model(self, model: str) -> bool:
+        m = str(model or "").strip()
+        if not m:
+            return False
+        if self.find_cnc_model(m):
+            return True
+        return is_cnc_model(m)
+
+    def save_cnc_model(
+        self,
+        name: str,
+        size_bracket: str,
+        default_veneer: str,
+        image_path: Optional[str] = None,
+        notes: str = "",
+        old_name: str = "",
+        clear_image: bool = False,
+    ) -> str:
+        nm = str(name or "").strip()
+        br = str(size_bracket or "").strip()
+        ven_raw = str(default_veneer or "").strip()
+        old_nm = str(old_name or "").strip()
+        if not nm:
+            raise ValueError("أدخل اسم موديل CNC أولاً.")
+        if br not in ("large", "small"):
+            raise ValueError("اختر ارتباط القياس (عالي أو ناصي).")
+        if not ven_raw:
+            raise ValueError("اختر القشرة المرتبطة بالموديل (إجبارية).")
+        ven_match = self.find_veneer_item_by_color(ven_raw)
+        if not ven_match:
+            raise ValueError(f"القشرة «{ven_raw}» غير موجودة حالياً في المخزن كنوع قشرة (veneer).")
+        ven_color = extract_veneer_color_name(ven_match[0])
+
+        dup = self.cur.execute(
+            "SELECT name FROM cnc_models WHERE LOWER(TRIM(name))=LOWER(?) AND name<>?",
+            (nm, old_nm),
+        ).fetchone()
+        if dup:
+            raise ValueError(f"يوجد موديل CNC آخر بنفس الاسم: {dup[0]}")
+
+        now_ts = now_iso_utc()
+        if old_nm and old_nm != nm:
+            ex_old = self.cur.execute(
+                "SELECT id, COALESCE(image_path,'') FROM cnc_models WHERE name=?", (old_nm,)
+            ).fetchone()
+            if ex_old:
+                new_img = "" if clear_image else (str(image_path) if image_path else str(ex_old[1] or ""))
+                self.record_tombstone("cncModels", old_nm, now_ts)
+                self.clear_tombstone("cncModels", nm)
+                self.cur.execute(
+                    "UPDATE cnc_models SET name=?, size_bracket=?, default_veneer=?, image_path=?, notes=?, updated_at=? WHERE id=?",
+                    (nm, br, ven_color, new_img, str(notes or "").strip(), now_ts, ex_old[0]),
+                )
+                self.conn.commit()
+                return nm
+
+        ex = self.cur.execute(
+            "SELECT id, COALESCE(image_path,'') FROM cnc_models WHERE name=?", (nm,)
+        ).fetchone()
+        self.clear_tombstone("cncModels", nm)
+        if ex:
+            new_img = "" if clear_image else (str(image_path) if image_path else str(ex[1] or ""))
+            self.cur.execute(
+                "UPDATE cnc_models SET size_bracket=?, default_veneer=?, image_path=?, notes=?, updated_at=? WHERE id=?",
+                (br, ven_color, new_img, str(notes or "").strip(), now_ts, ex[0]),
+            )
+        else:
+            new_img = "" if clear_image else str(image_path or "")
+            self.cur.execute(
+                "INSERT INTO cnc_models (name, size_bracket, default_veneer, image_path, notes, updated_at) VALUES (?,?,?,?,?,?)",
+                (nm, br, ven_color, new_img, str(notes or "").strip(), now_ts),
+            )
+        self.conn.commit()
+        return nm
+
+    # ---------------- Trim (Jarjooba / Covers) BOM Rules ----------------
+    def get_trim_bom_rules(
+        self, trim_type: Optional[str] = None, calc_mode: Optional[str] = None
+    ) -> list[tuple[int, str, str, float, float, str, str]]:
+        sql = (
+            "SELECT id, trim_type, calc_mode, COALESCE(max_length_cm,0), COALESCE(veneer_qty,0), "
+            "COALESCE(sync_uid,''), COALESCE(updated_at,'') FROM trim_bom_rules"
+        )
+        clauses: list[str] = []
+        params: list = []
+        if trim_type:
+            clauses.append("trim_type=?")
+            params.append(str(trim_type))
+        if calc_mode:
+            clauses.append("calc_mode=?")
+            params.append(str(calc_mode))
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        rows = self.cur.execute(sql, tuple(params)).fetchall()
+        out = [
+            (
+                int(r[0]),
+                str(r[1] or "jarjooba"),
+                str(r[2] or "set"),
+                _to_float(r[3]),
+                _to_float(r[4]),
+                str(r[5] or ""),
+                str(r[6] or ""),
+            )
+            for r in rows
+        ]
+        out.sort(key=lambda x: (0 if x[1] == "jarjooba" else 1, 0 if x[2] == "set" else 1, 1 if x[3] <= 0 else 0, x[3], x[0]))
+        return out
+
+    def lookup_trim_set_veneer(self, trim_type: str, length_cm: float) -> float:
+        ttype = "covers" if trim_type == "covers" else "jarjooba"
+        rows = self.get_trim_bom_rules(trim_type=ttype, calc_mode="set")
+        if not rows:
+            return (
+                lookup_covers_with_doors_veneer(length_cm)
+                if ttype == "covers"
+                else lookup_jarjooba_with_doors_veneer(length_cm)
+            )
+        finite = [r for r in rows if r[3] > 0]
+        open_ended = [r for r in rows if r[3] <= 0]
+        for r in finite:
+            if length_cm <= r[3]:
+                return max(0.0, r[4])
+        if open_ended:
+            return max(0.0, open_ended[-1][4])
+        return max(0.0, finite[-1][4])
+
+    def lookup_trim_meter_rate(self, trim_type: str) -> float:
+        ttype = "covers" if trim_type == "covers" else "jarjooba"
+        rows = self.get_trim_bom_rules(trim_type=ttype, calc_mode="meter")
+        if rows and rows[0][4] > 0:
+            return rows[0][4]
+        return 0.3 if ttype == "covers" else 0.4
+
+    def save_trim_bom_rule(
+        self,
+        trim_type: str,
+        calc_mode: str,
+        max_length_cm: float,
+        veneer_qty: float,
+        rule_id: Optional[int] = None,
+    ) -> str:
+        ttype = "covers" if str(trim_type) == "covers" else "jarjooba"
+        cmode = "meter" if str(calc_mode) == "meter" else "set"
+        mlen = 0.0 if cmode == "meter" else max(0.0, round(_to_float(max_length_cm), 2))
+        vqty = round(_to_float(veneer_qty), 4)
+        if vqty <= 0:
+            raise ValueError("أدخل كمية قشرة أكبر من صفر.")
+        now_ts = now_iso_utc()
+
+        if rule_id is not None:
+            ex = self.cur.execute(
+                "SELECT id, COALESCE(sync_uid,'') FROM trim_bom_rules WHERE id=?", (int(rule_id),)
+            ).fetchone()
+            if ex:
+                suid = str(ex[1] or "").strip() or f"trim-{secrets.token_hex(5)}"
+                self.clear_tombstone("trimBomRules", suid)
+                self.cur.execute(
+                    "UPDATE trim_bom_rules SET trim_type=?, calc_mode=?, max_length_cm=?, veneer_qty=?, sync_uid=?, updated_at=? WHERE id=?",
+                    (ttype, cmode, mlen, vqty, suid, now_ts, int(ex[0])),
+                )
+                self.conn.commit()
+                return suid
+
+        if cmode == "meter":
+            ex_m = self.cur.execute(
+                "SELECT id, COALESCE(sync_uid,'') FROM trim_bom_rules WHERE trim_type=? AND calc_mode='meter' ORDER BY id ASC LIMIT 1",
+                (ttype,),
+            ).fetchone()
+            if ex_m:
+                suid = str(ex_m[1] or "").strip() or (f"trim-{'cov' if ttype == 'covers' else 'jar'}-meter")
+                self.clear_tombstone("trimBomRules", suid)
+                self.cur.execute(
+                    "UPDATE trim_bom_rules SET max_length_cm=0, veneer_qty=?, sync_uid=?, updated_at=? WHERE id=?",
+                    (vqty, suid, now_ts, int(ex_m[0])),
+                )
+                self.conn.commit()
+                return suid
+            suid = f"trim-{'cov' if ttype == 'covers' else 'jar'}-meter"
+        else:
+            ex_s = self.cur.execute(
+                "SELECT id, COALESCE(sync_uid,'') FROM trim_bom_rules WHERE trim_type=? AND calc_mode='set' AND ABS(COALESCE(max_length_cm,0)-?)<0.001 LIMIT 1",
+                (ttype, mlen),
+            ).fetchone()
+            if ex_s:
+                suid = str(ex_s[1] or "").strip() or f"trim-{secrets.token_hex(5)}"
+                self.clear_tombstone("trimBomRules", suid)
+                self.cur.execute(
+                    "UPDATE trim_bom_rules SET veneer_qty=?, sync_uid=?, updated_at=? WHERE id=?",
+                    (vqty, suid, now_ts, int(ex_s[0])),
+                )
+                self.conn.commit()
+                return suid
+            len_tag = "open" if mlen <= 0 else str(int(mlen) if float(mlen).is_integer() else mlen)
+            suid = f"trim-{'cov' if ttype == 'covers' else 'jar'}-set-{len_tag}-{secrets.token_hex(3)}"
+
+        self.clear_tombstone("trimBomRules", suid)
+        self.cur.execute(
+            "INSERT INTO trim_bom_rules (trim_type, calc_mode, max_length_cm, veneer_qty, sync_uid, updated_at) VALUES (?,?,?,?,?,?)",
+            (ttype, cmode, mlen, vqty, suid, now_ts),
+        )
+        self.conn.commit()
+        return suid
+
+    def delete_trim_bom_rule(self, rule_id: int) -> None:
+        row = self.cur.execute(
+            "SELECT id, calc_mode, COALESCE(sync_uid,'') FROM trim_bom_rules WHERE id=?", (int(rule_id),)
+        ).fetchone()
+        if not row:
+            return
+        if str(row[1] or "") == "meter":
+            raise ValueError("لا يمكن حذف معامل المتر الأساسي؛ يمكنك تعديل قيمته فقط.")
+        suid = str(row[2] or "").strip() or f"trim-row-{row[0]}"
+        self.record_tombstone("trimBomRules", suid, now_iso_utc())
+        self.cur.execute("DELETE FROM trim_bom_rules WHERE id=?", (int(row[0]),))
+        self.conn.commit()
+
+    def reset_trim_bom_rules(self) -> None:
+        now_ts = now_iso_utc()
+        for r in self.get_trim_bom_rules():
+            if r[5]:
+                self.clear_tombstone("trimBomRules", r[5])
+        self.cur.execute("DELETE FROM trim_bom_rules")
+        for suid, ttype, cmode, mlen, vqty in DEFAULT_TRIM_BOM_RULES:
+            self.clear_tombstone("trimBomRules", suid)
+            self.cur.execute(
+                "INSERT INTO trim_bom_rules (trim_type, calc_mode, max_length_cm, veneer_qty, sync_uid, updated_at) VALUES (?,?,?,?,?,?)",
+                (ttype, cmode, mlen, vqty, suid, now_ts),
+            )
+        self.conn.commit()
+
+    def delete_cnc_model(self, name: str) -> None:
+        nm = str(name or "").strip()
+        if not nm:
+            return
+        self.record_tombstone("cncModels", nm, now_iso_utc())
+        self.cur.execute("DELETE FROM cnc_models WHERE name=?", (nm,))
+        self.conn.commit()
+
     def find_ready_face_item(self, model: str, bracket: str) -> Optional[tuple[str, str, str]]:
         target_kind = "face_large" if bracket == "large" else "face_small"
         clean = extract_face_model_name(model).lower()
@@ -1386,7 +1820,14 @@ class LegacyDoorsDB:
             return p if p and os.path.exists(p) else ""
 
         bracket = door_size_bracket(measure)
-        cnc = is_cnc_model(model)
+        if str(model or "").strip():
+            cnc_m = self.find_cnc_model(model, bracket)
+            if cnc_m:
+                p_cnc = str(cnc_m[3] or "")
+                if p_cnc and os.path.exists(p_cnc):
+                    return p_cnc, f"موديل {cnc_m[0]}"
+
+        cnc = self.is_cnc_order_model(model)
         if not cnc and str(model or "").strip():
             face = self.find_ready_face_item(model, bracket)
             if face:
@@ -1457,10 +1898,12 @@ class LegacyDoorsDB:
         covers_included: bool = False,
         covers_count: int = 0,
         covers_length: str = "",
+        jarjooba_as_set: Optional[bool] = None,
+        covers_as_set: Optional[bool] = None,
     ) -> dict:
         dn = max(0, doors_count) if has_doors else 0
         doors_active = dn > 0
-        dtype = "cnc" if is_cnc_model(model) else "imported"
+        dtype = "cnc" if self.is_cnc_order_model(model) else "imported"
         bracket = door_size_bracket(measure)
 
         j_raw = max(0, jarjooba_count)
@@ -1468,8 +1911,29 @@ class LegacyDoorsDB:
         j_len = parse_length_cm(jarjooba_length)
         k_len = parse_length_cm(covers_length)
 
-        eff_j = (j_raw if j_raw > 0 else dn) if (doors_active and (jarjooba_included or j_raw > 0)) else (0 if doors_active else j_raw)
-        eff_k = (k_raw if k_raw > 0 else dn) if (doors_active and (covers_included or k_raw > 0)) else (0 if doors_active else k_raw)
+        if jarjooba_as_set is None:
+            jar_as_set = bool(doors_active and (jarjooba_included or j_raw > 0))
+            eff_j = (j_raw if j_raw > 0 else dn) if jar_as_set else (0 if doors_active else j_raw)
+        else:
+            jar_as_set = bool(doors_active and jarjooba_included and jarjooba_as_set)
+            if jar_as_set:
+                eff_j = j_raw if j_raw > 0 else dn
+            elif jarjooba_included:
+                eff_j = j_raw
+            else:
+                eff_j = 0
+
+        if covers_as_set is None:
+            cov_as_set = bool(doors_active and (covers_included or k_raw > 0))
+            eff_k = (k_raw if k_raw > 0 else dn) if cov_as_set else (0 if doors_active else k_raw)
+        else:
+            cov_as_set = bool(doors_active and covers_included and covers_as_set)
+            if cov_as_set:
+                eff_k = k_raw if k_raw > 0 else dn
+            elif covers_included:
+                eff_k = k_raw
+            else:
+                eff_k = 0
 
         matched_face_name = ""
         matched_face_veneer = ""
@@ -1483,16 +1947,28 @@ class LegacyDoorsDB:
             else:
                 matched_face_name = "وجه باب جاهز 91*235" if bracket == "large" else "وجه باب جاهز 91*215"
 
-        raw_color = str(color or "").strip() or matched_face_veneer
+        matched_cnc_veneer = ""
+        if doors_active and dtype == "cnc" and str(model or "").strip():
+            found_cnc = self.find_cnc_model(model, bracket)
+            if found_cnc and found_cnc[2]:
+                matched_cnc_veneer = found_cnc[2]
+
+        raw_color = str(color or "").strip() or matched_cnc_veneer or matched_face_veneer
         matched_veneer = self.find_veneer_item_by_color(raw_color) if raw_color else None
         veneer_item_name = matched_veneer[0] if matched_veneer else (format_veneer_item_name(raw_color) if raw_color else "قشرة")
 
-        raw_edge_band = (
-            (matched_face_edge or raw_color)
-            if dtype == "imported"
-            else ((matched_veneer[1] if matched_veneer else "") or raw_color)
-        )
-        matched_edge_band = self.find_edge_band_item(raw_edge_band) if raw_edge_band else None
+        matched_edge_band = None
+        ven_edge_ref = str(matched_veneer[1] or "").strip() if matched_veneer else ""
+        edge_band_linked = False
+        if ven_edge_ref:
+            matched_edge_band = self.find_edge_band_item(ven_edge_ref) or format_edge_band_item_name(ven_edge_ref)
+            edge_band_linked = True
+        elif dtype == "imported" and matched_face_edge:
+            matched_edge_band = self.find_edge_band_item(matched_face_edge) or format_edge_band_item_name(matched_face_edge)
+            edge_band_linked = True
+        elif raw_color:
+            matched_edge_band = self.find_edge_band_item(raw_color)
+        raw_edge_band = ven_edge_ref or matched_face_edge or raw_color
         edge_band_item_name = (
             matched_edge_band
             if matched_edge_band
@@ -1556,25 +2032,161 @@ class LegacyDoorsDB:
                     _add_line(r_nm_s, str(r_unit or "قطعة"), qty_val, "shared", "shared", f"{dn} باب")
 
         if eff_j > 0:
-            if doors_active:
-                rate = lookup_jarjooba_with_doors_veneer(j_len if j_len > 0 else 210.0)
-                _add_line(veneer_item_name, "m2", eff_j * rate, "cnc", "veneer", f"جرجوب ({int(j_len) if j_len > 0 else 210}) × {eff_j}")
+            if jar_as_set:
+                eff_jlen = j_len if j_len > 0 else 210.0
+                rate = self.lookup_trim_set_veneer("jarjooba", eff_jlen)
+                _add_line(
+                    veneer_item_name,
+                    "m2",
+                    eff_j * rate,
+                    "cnc",
+                    "veneer",
+                    f"جرجوب طقم ({eff_jlen:g}سم: 2 قائم + رأس) × {eff_j}",
+                )
             elif j_len > 0:
-                _add_line(veneer_item_name, "m2", eff_j * (j_len / 100.0) * 0.4, "cnc", "veneer", f"جرجوب منفرد {j_len:g}سم × {eff_j}")
+                m_rate = self.lookup_trim_meter_rate("jarjooba")
+                _add_line(
+                    veneer_item_name,
+                    "m2",
+                    eff_j * (j_len / 100.0) * m_rate,
+                    "cnc",
+                    "veneer",
+                    f"جرجوب منفرد ({j_len:g}سم × {eff_j} قطعة)",
+                )
 
         if eff_k > 0:
-            if doors_active:
-                rate = lookup_covers_with_doors_veneer(k_len if k_len > 0 else 230.0)
-                _add_line(veneer_item_name, "m2", eff_k * rate, "cnc", "veneer", f"كفرات ({int(k_len) if k_len > 0 else 230}) × {eff_k}")
+            if cov_as_set:
+                eff_klen = k_len if k_len > 0 else 230.0
+                rate = self.lookup_trim_set_veneer("covers", eff_klen)
+                _add_line(
+                    veneer_item_name,
+                    "m2",
+                    eff_k * rate,
+                    "cnc",
+                    "veneer",
+                    f"كفرات طقم ({eff_klen:g}سم: 4 قوائم + 2 رأس قصيرة) × {eff_k}",
+                )
             elif k_len > 0:
-                _add_line(veneer_item_name, "m2", eff_k * (k_len / 100.0) * 0.3, "cnc", "veneer", f"كفرات منفردة {k_len:g}سم × {eff_k}")
+                m_rate = self.lookup_trim_meter_rate("covers")
+                _add_line(
+                    veneer_item_name,
+                    "m2",
+                    eff_k * (k_len / 100.0) * m_rate,
+                    "cnc",
+                    "veneer",
+                    f"كفرات منفردة ({k_len:g}سم × {eff_k} قطعة)",
+                )
 
         return {
             "has_doors": doors_active,
             "doors_count": dn,
             "door_type": dtype,
             "bracket": bracket,
+            "edge_band_linked": edge_band_linked,
+            "edge_band_item": edge_band_item_name,
+            "veneer_item": veneer_item_name,
+            "jar_as_set": jar_as_set,
+            "cov_as_set": cov_as_set,
             "lines": list(line_map.values()),
+        }
+
+    def check_order_stock_availability(
+        self,
+        model: str,
+        measure: str,
+        color: str,
+        doors_count: int,
+        has_doors: bool = True,
+        jarjooba_included: bool = False,
+        jarjooba_count: int = 0,
+        jarjooba_length: str = "",
+        covers_included: bool = False,
+        covers_count: int = 0,
+        covers_length: str = "",
+        jarjooba_as_set: Optional[bool] = None,
+        covers_as_set: Optional[bool] = None,
+        existing_order_no: str = "",
+    ) -> dict:
+        plan = self.compute_order_material_plan(
+            model=model,
+            measure=measure,
+            color=color,
+            doors_count=doors_count,
+            has_doors=has_doors,
+            jarjooba_included=jarjooba_included,
+            jarjooba_count=jarjooba_count,
+            jarjooba_length=jarjooba_length,
+            covers_included=covers_included,
+            covers_count=covers_count,
+            covers_length=covers_length,
+            jarjooba_as_set=jarjooba_as_set,
+            covers_as_set=covers_as_set,
+        )
+        refund_map: dict[str, float] = {}
+        ono = str(existing_order_no or "").strip()
+        if ono:
+            for r_nm, r_qty in self.cur.execute(
+                "SELECT item_name, qty FROM warehouse_movements "
+                "WHERE ref_order_no=? AND notes LIKE '[تلقائي - فاتورة]%'",
+                (ono,),
+            ).fetchall():
+                key = str(r_nm or "")
+                refund_map[key] = round(refund_map.get(key, 0.0) + _to_float(r_qty), 4)
+
+        missing_items: list[dict] = []
+        shortages: list[dict] = []
+        critical: list[dict] = []
+        for ln in plan["lines"]:
+            nm = ln["item_name"]
+            req = round(_to_float(ln["qty"]), 4)
+            row = self.cur.execute(
+                "SELECT incoming_qty, consumed_qty, min_alert, unit FROM warehouse_items WHERE name=?",
+                (nm,),
+            ).fetchone()
+            if not row:
+                ln["available"] = 0.0
+                ln["after"] = round(-req, 4)
+                ln["min_alert"] = 0.0
+                ln["status"] = "missing"
+                missing_items.append({"item_name": nm, "required": req, "unit": ln["unit"]})
+                continue
+            inc_f, cons_f, min_f = _to_float(row[0]), _to_float(row[1]), _to_float(row[2])
+            unit_s = str(row[3] or ln["unit"] or "")
+            avail = round(inc_f - cons_f + refund_map.get(nm, 0.0), 4)
+            after = round(avail - req, 4)
+            ln["available"] = avail
+            ln["after"] = after
+            ln["min_alert"] = min_f
+            ln["unit"] = unit_s or ln["unit"]
+            if after < -1e-6:
+                ln["status"] = "shortage"
+                shortages.append({
+                    "item_name": nm,
+                    "required": req,
+                    "available": avail,
+                    "shortage": round(req - avail, 4),
+                    "unit": ln["unit"],
+                    "min_alert": min_f,
+                })
+            elif after <= 0 or (min_f > 0 and after <= min_f):
+                ln["status"] = "critical"
+                critical.append({
+                    "item_name": nm,
+                    "required": req,
+                    "available": avail,
+                    "after": after,
+                    "unit": ln["unit"],
+                    "min_alert": min_f,
+                })
+            else:
+                ln["status"] = "ok"
+
+        return {
+            "plan": plan,
+            "missing_items": missing_items,
+            "shortages": shortages,
+            "critical": critical,
+            "ok": (not missing_items and not shortages),
         }
 
     def reverse_order_warehouse_deduction(self, order_no: str) -> None:
@@ -1582,15 +2194,17 @@ class LegacyDoorsDB:
         if not ono:
             return
         self.cur.execute(
-            "SELECT id, item_name, qty FROM warehouse_movements "
+            "SELECT id, item_name, qty, COALESCE(sync_uid,'') FROM warehouse_movements "
             "WHERE ref_order_no=? AND notes LIKE '[تلقائي - فاتورة]%'",
             (ono,),
         )
         prev_rows = self.cur.fetchall()
-        for _, nm, qty in prev_rows:
+        now_ts = now_iso_utc()
+        for mid, nm, qty, suid in prev_rows:
+            self.record_tombstone("subLogs", str(suid or "").strip() or f"whm-{mid}", now_ts)
             self.cur.execute(
-                "UPDATE warehouse_items SET consumed_qty = MAX(0, consumed_qty - ?) WHERE name=?",
-                (_to_float(qty), str(nm)),
+                "UPDATE warehouse_items SET consumed_qty = consumed_qty - ?, updated_at=? WHERE name=?",
+                (_to_float(qty), now_ts, str(nm)),
             )
         if prev_rows:
             self.cur.execute(
@@ -1614,7 +2228,10 @@ class LegacyDoorsDB:
         covers_included: bool = False,
         covers_count: int = 0,
         covers_length: str = "",
+        jarjooba_as_set: Optional[bool] = None,
+        covers_as_set: Optional[bool] = None,
     ) -> list[tuple[str, float, str, float]]:
+        self.last_missing_warehouse_items: list[str] = []
         ono = str(order_no or "").strip()
         if not ono:
             return []
@@ -1632,6 +2249,8 @@ class LegacyDoorsDB:
             covers_included=covers_included,
             covers_count=covers_count,
             covers_length=covers_length,
+            jarjooba_as_set=jarjooba_as_set,
+            covers_as_set=covers_as_set,
         )
         if not plan["lines"]:
             return []
@@ -1643,32 +2262,33 @@ class LegacyDoorsDB:
             else "جرجوب/كفرات منفرد"
         )
         touched: set[str] = set()
+        missing_items: list[str] = []
+        now_ts = now_iso_utc()
 
         for line in plan["lines"]:
             item_nm = line["item_name"]
             q_val = line["qty"]
             cat = line["category"]
-            ikind = line["item_kind"]
-            unit = line["unit"]
             note_txt = f"[تلقائي - فاتورة] {header_tag} — {line['detail']}"
-            touched.add(item_nm)
 
             self.cur.execute("SELECT id FROM warehouse_items WHERE name=?", (item_nm,))
             if not self.cur.fetchone():
-                self.cur.execute(
-                    "INSERT INTO warehouse_items (name, unit, incoming_qty, consumed_qty, min_alert, category, item_kind, notes) "
-                    "VALUES (?,?,0,0,0,?,?,?)",
-                    (item_nm, unit, cat, ikind, "مضاف تلقائياً من التركيبة"),
-                )
+                print(f"[warehouse] missing item for order {ono}: {item_nm}")
+                if item_nm not in missing_items:
+                    missing_items.append(item_nm)
+                continue
+            touched.add(item_nm)
             self.cur.execute(
-                "UPDATE warehouse_items SET consumed_qty = consumed_qty + ? WHERE name=?",
-                (q_val, item_nm),
+                "UPDATE warehouse_items SET consumed_qty = consumed_qty + ?, updated_at=? WHERE name=?",
+                (q_val, now_ts, item_nm),
             )
+            suid = f"whm-{ono}-{secrets.token_hex(5)}"
             self.cur.execute(
-                "INSERT INTO warehouse_movements (item_name, move_type, qty, move_date, ref_order_no, category, notes) "
-                "VALUES (?,?,?,?,?,?,?)",
-                (item_nm, "مستهلك", q_val, dt_str, ono, cat, note_txt),
+                "INSERT INTO warehouse_movements (item_name, move_type, qty, move_date, ref_order_no, category, notes, sync_uid) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (item_nm, "مستهلك", q_val, dt_str, ono, cat, note_txt, suid),
             )
+        self.last_missing_warehouse_items = missing_items
         self.conn.commit()
         return [c for c in self.get_critical_warehouse_items() if c[0] in touched]
 
@@ -1710,8 +2330,8 @@ class LegacyDoorsDB:
                         return qf
             return fallback
 
-        jar_v = lookup_jarjooba_with_doors_veneer(jar_len_cm) if jar_len_cm > 0 else 0.0
-        cov_v = lookup_covers_with_doors_veneer(cov_len_cm) if cov_len_cm > 0 else 0.0
+        jar_v = self.lookup_trim_set_veneer("jarjooba", jar_len_cm) if jar_len_cm > 0 else 0.0
+        cov_v = self.lookup_trim_set_veneer("covers", cov_len_cm) if cov_len_cm > 0 else 0.0
         acc_v = round(jar_v + cov_v, 4)
 
         wood_rem = 0.0
@@ -2104,6 +2724,11 @@ QTableWidget {
     selection-color: #0F172A;
     font-size: 15px;
     font-weight: 600;
+}
+
+QTableWidget::item:selected {
+    background-color: #CCFBF1;
+    color: #0F172A;
 }
 
 QHeaderView::section {
@@ -2502,7 +3127,7 @@ class StatsDialog(QDialog):
             ono_fmt = f"{ono_s} #"
 
             if dq_i > 0:
-                is_cnc = is_cnc_model(mod_raw) or ("cnc" in mod_raw.lower())
+                is_cnc = self.db.is_cnc_order_model(mod_raw) or ("cnc" in mod_raw.lower())
                 mod_disp = f"cnc ({mod_raw})" if (is_cnc and mod_raw and mod_raw.lower() != "cnc") else ("cnc" if is_cnc else (mod_raw or "جاهز"))
                 st_lbl = "كامل" if (dn > 0 and tot_pd >= dn) else "جزئي"
                 if (state_filter == "الكل" or state_filter == st_lbl) and (kind_filter in ("الكل", "باب")):
@@ -2578,7 +3203,7 @@ class StatsDialog(QDialog):
                 continue
             md_s = str(md or "").strip()
             if disp_type == "باب":
-                is_cnc = is_cnc_model(md_s) or ("cnc" in md_s.lower())
+                is_cnc = self.db.is_cnc_order_model(md_s) or ("cnc" in md_s.lower())
                 mod_disp = f"cnc ({md_s})" if (is_cnc and md_s and md_s.lower() != "cnc") else ("cnc" if is_cnc else (md_s or "جاهز"))
                 if is_cnc:
                     stk_cnc += sq_i
@@ -3172,7 +3797,6 @@ class PaymentDialog(QDialog):
                 self.logs_table.setItem(r_idx, c_idx, it)
 
         rem_usd = max(0.0, self.tot_usd - tot_paid_usd)
-        rem_iqd = int(round(rem_usd * self.order_rate))
         next_paid_in = round(tot_paid_usd, 2) if self.order_curr == "$" else round(tot_paid_usd * self.order_rate, 0)
 
         self.db.cur.execute(
@@ -3185,7 +3809,7 @@ class PaymentDialog(QDialog):
         self.result_rem_usd = rem_usd
         self.lbl_pay_summary.setText(
             f"المبلغ الكلي: ${self.tot_usd:,.2f}   |   إجمالي المدفوع: ${tot_paid_usd:,.2f}   |   "
-            f"المتبقي: ${rem_usd:,.2f} ({rem_iqd:,} د.ع)"
+            f"المتبقي: ${rem_usd:,.2f}"
         )
 
     def _fill_remaining(self) -> None:
@@ -3206,8 +3830,15 @@ class PaymentDialog(QDialog):
             QMessageBox.warning(self, "تنبيه", "يرجى إدخال مبلغ الدفعة أكبر من صفر")
             return
         curr = self.cb_curr.currentText().strip() or "د.ع"
-        rt = 1.0 if curr == "$" else (self.sp_rate.value() or self.order_rate)
-        amt_usd = amt if curr == "$" else (amt / rt)
+        if curr == "$":
+            rt = 1.0
+            amt_usd = amt
+        else:
+            rt = self.sp_rate.value()
+            if rt <= 0:
+                QMessageBox.warning(self, "تنبيه", "أدخل سعر الصرف لتحويل الدفعة من الدينار إلى الدولار.")
+                return
+            amt_usd = amt / rt
         self.db.cur.execute(
             "INSERT INTO payment_logs (order_no, pay_date, amount, currency, exchange_rate, amount_usd, notes) "
             "VALUES (?,?,?,?,?,?,?)",
@@ -3216,7 +3847,7 @@ class PaymentDialog(QDialog):
                 self.inp_date.text().strip() or str(date.today()),
                 amt,
                 curr,
-                self.order_rate if curr == "$" else rt,
+                rt,
                 round(amt_usd, 2),
                 self.inp_notes.text().strip(),
             ),
@@ -4047,15 +4678,18 @@ class OrderDetailsDialog(QDialog):
         curr = str(self.d["paid_currency"] or "د.ع").strip()
         paid_usd = paid_in if curr == "$" else paid_in / rate
         rem_usd = max(0.0, tot_usd - paid_usd)
-        rem_iqd = rem_usd * rate
         pay_logs = self.db.get_payment_logs(self.order_no)
+        dep_txt = (
+            f"${paid_in:,.2f}"
+            if curr == "$"
+            else f"{paid_in:,.0f} د.ع = ${paid_usd:,.2f} (صرف {rate:,.0f})"
+        )
 
         fin_pairs = [
             ("سعر الباب / الجرجوبة / الكفرات:", f"{_to_float(self.d['price']):.2f}$ / {_to_float(self.d['jargouba_price']):.2f}$ / {_to_float(self.d['kafarat_price']):.2f}$"),
             ("المبلغ الكلي ($):", f"${tot_usd:,.2f}"),
-            ("العربون / إجمالي المدفوع:", f"{paid_in:,.0f} {curr} (${paid_usd:,.2f}) · صرف {rate:,.0f}"),
+            ("العربون / إجمالي المدفوع:", dep_txt),
             ("المتبقي ($):", f"${rem_usd:,.2f}"),
-            ("المتبقي (د.ع):", f"{int(rem_iqd):,} د.ع"),
             ("سجل الدفعات:", f"{len(pay_logs)} دفعة مسجلة" if pay_logs else "دفعة واحدة / غير مجزأة"),
             ("تفاصيل أخرى:", str(self.d["other_details"] or "لا توجد")),
         ]
@@ -4258,7 +4892,7 @@ class WarehouseDialog(QDialog):
         btn_open_prev.setStyleSheet(
             "background:#F0FDFA; color:#0F766E; border:1px solid #99F6E4; border-radius:6px; padding:5px 10px; font-weight:700;"
         )
-        btn_open_prev.clicked.connect(lambda: self.tabs.setCurrentIndex(4))
+        btn_open_prev.clicked.connect(lambda: self.tabs.setCurrentIndex(5))
         flt_bar.addWidget(btn_open_prev)
 
         btn_quick_new = QPushButton("+ إدخال مادة / شريط / قشرة")
@@ -4422,17 +5056,25 @@ class WarehouseDialog(QDialog):
         self.btn_delete_card.setEnabled(False)
         cbl.addWidget(self.btn_delete_card)
 
-        self.lbl_in_default_veneer = QLabel("القشرة المرتبطة (للجراجيب والكفرات):")
+        self.lbl_in_default_veneer = QLabel("القشرة المرتبطة:")
         self.in_default_veneer = QComboBox()
         self.in_default_veneer.setEditable(True)
-        self.in_default_veneer.lineEdit().setPlaceholderText("اختياري: اسم القشرة المطابقة عند الشركة...")
+        self.in_default_veneer.lineEdit().setPlaceholderText("اختياري: اسم القشرة المرتبطة بهذا الصنف...")
         self.in_default_veneer.currentTextChanged.connect(lambda _t: self._on_link_text_changed("veneer"))
 
         self.lbl_in_default_edge = QLabel("شريط الحافة المرتبط:")
         self.in_default_edge = QComboBox()
         self.in_default_edge.setEditable(True)
-        self.in_default_edge.lineEdit().setPlaceholderText("اختياري: اسم/لون شريط الحافة الخاص بهذا الصنف...")
+        self.in_default_edge.lineEdit().setPlaceholderText("اختر شريط الحافة المرتبط بهذه القشرة/الصنف...")
         self.in_default_edge.currentTextChanged.connect(lambda _t: self._on_link_text_changed("edge_band"))
+
+        self.lbl_in_edge_veneer_ro = QLabel("القشرة المرتبطة (للقراءة فقط):")
+        self.in_edge_veneer_ro = QLineEdit()
+        self.in_edge_veneer_ro.setReadOnly(True)
+        self.in_edge_veneer_ro.setPlaceholderText("غير مربوط")
+        self.in_edge_veneer_ro.setStyleSheet(
+            "background:#F1F5F9; color:#334155; border:1px solid #CBD5E1; border-radius:6px; padding:5px 8px; font-weight:700;"
+        )
 
         # Inline smart linked-card verification boxes
         self.ven_link_box = QFrame()
@@ -4530,6 +5172,8 @@ class WarehouseDialog(QDialog):
         ig.addWidget(self.in_default_veneer, 6, 1)
         ig.addWidget(self.lbl_in_default_edge, 6, 2)
         ig.addWidget(self.in_default_edge, 6, 3)
+        ig.addWidget(self.lbl_in_edge_veneer_ro, 6, 0)
+        ig.addWidget(self.in_edge_veneer_ro, 6, 1, 1, 3)
         ig.addWidget(self.ven_link_box, 7, 0, 1, 2)
         ig.addWidget(self.edge_link_box, 7, 2, 1, 2)
         ig.addWidget(self.lbl_in_img, 8, 0)
@@ -4728,20 +5372,125 @@ class WarehouseDialog(QDialog):
 
         v4.addLayout(bom_split, 1)
 
-        acc_ref = QLabel(
-            "ملحقات PVC (قشرة فقط حسب اللون):  "
-            "• الجراجيب مع الأبواب: 210←2m² | 240←2m² | 270←2.5m² | 300←3m²   "
-            "• الكفرات مع الأبواب: 230←3m² | 250←3.25m² | 300←3.8m² | 315←4m²   "
-            "• بدون أبواب (منفرد): الجرجوبة = الطول(م)×0.4×العدد  |  الكفرات = الطول(م)×0.3×العدد"
-        )
-        acc_ref.setWordWrap(True)
-        acc_ref.setStyleSheet(
+        self.lbl_acc_ref = QLabel("")
+        self.lbl_acc_ref.setWordWrap(True)
+        self.lbl_acc_ref.setStyleSheet(
             "background:#F8FAFC; border:1px solid #CBD5E1; border-radius:8px; padding:7px; color:#334155; font-size:12px;"
         )
-        v4.addWidget(acc_ref)
-        tabs.addTab(p4, "4) تركيبة المواد (قواعد الخصم والجراجيب والكفرات)")
+        v4.addWidget(self.lbl_acc_ref)
+        tabs.addTab(p4, "4) تركيبة المواد (الأبواب)")
 
-        # Tab 5: Complete Door Preview & Calculator (Jarjooba + Covers + Veneer + Face + Other Material)
+        # Tab 5: CNC Models (independent catalog — no warehouse balance or deduction)
+        self._cnc_model_image_path = ""
+        self._cnc_model_clear_image = False
+        self._editing_cnc_model_name = ""
+
+        p_cnc = QWidget()
+        v_cnc = QVBoxLayout(p_cnc)
+        v_cnc.setSpacing(8)
+        v_cnc.setContentsMargins(6, 8, 6, 6)
+
+        cnc_info = QLabel(
+            "موديلات CNC تعريفية فقط (ليست مادة مخزنية، لا رصيد لها ولا تُخصم من المخزن). "
+            "يتم فلترتها في الطلب حسب القياس (عالي ≥ 216 / ناصي ≤ 215)، والقشرة المرتبطة إجبارية من قشرات المخزن الحالية فقط."
+        )
+        cnc_info.setWordWrap(True)
+        cnc_info.setStyleSheet(
+            "background:#F0F9FF; border:1px solid #BAE6FD; border-radius:8px; padding:8px; color:#0C4A6E; font-weight:700; font-size:12px;"
+        )
+        v_cnc.addWidget(cnc_info)
+
+        cm_box = QFrame()
+        cm_box.setObjectName("PricingGrid")
+        cm_g = QGridLayout(cm_box)
+        cm_g.setSpacing(8)
+        cm_g.setContentsMargins(10, 10, 10, 10)
+
+        self.cnc_m_name = QLineEdit()
+        self.cnc_m_name.setPlaceholderText("مثال: CNC-01 (بدون الحاجة لكتابة H أو L)")
+
+        self.cnc_m_bracket = QComboBox()
+        self.cnc_m_bracket.addItem("— اختر القياس —", "")
+        self.cnc_m_bracket.addItem("عالي (216 فما فوق)", "large")
+        self.cnc_m_bracket.addItem("ناصي (215 فما دون)", "small")
+
+        self.cnc_m_veneer = QComboBox()
+        self.cnc_m_veneer.setEditable(False)
+
+        self.cnc_m_notes = QLineEdit()
+        self.cnc_m_notes.setPlaceholderText("ملاحظات اختيارية...")
+
+        cm_img_box = QFrame()
+        cm_img_box.setObjectName("SummaryBox")
+        cm_ib = QHBoxLayout(cm_img_box)
+        cm_ib.setContentsMargins(8, 6, 8, 6)
+        cm_ib.setSpacing(10)
+        self.cnc_m_img_preview = QLabel("لا توجد\nصورة")
+        self.cnc_m_img_preview.setFixedSize(56, 56)
+        self.cnc_m_img_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cnc_m_img_preview.setStyleSheet(
+            "border: 1px dashed #CBD5E1; background: #FFFFFF; border-radius: 6px; color: #94A3B8; font-size: 10px;"
+        )
+        self.cnc_m_img_status = QLabel("اختياري: صورة الباب (تظهر تلقائياً في أسفل الفاتورة عند اختيار الموديل)")
+        self.cnc_m_img_status.setStyleSheet("color:#475569; font-size:12px;")
+        self.cnc_m_img_status.setWordWrap(True)
+        btn_cm_pick_img = QPushButton("اختر صورة")
+        btn_cm_pick_img.clicked.connect(self._choose_cnc_model_image)
+        self.btn_cm_clr_img = QPushButton("إزالة")
+        self.btn_cm_clr_img.clicked.connect(lambda: self._set_cnc_model_image_preview("", cleared=True))
+        self.btn_cm_clr_img.setVisible(False)
+        cm_ib.addWidget(self.cnc_m_img_preview)
+        cm_ib.addWidget(self.cnc_m_img_status, 1)
+        cm_ib.addWidget(btn_cm_pick_img)
+        cm_ib.addWidget(self.btn_cm_clr_img)
+
+        cm_g.addWidget(QLabel("اسم الموديل:"), 0, 0)
+        cm_g.addWidget(self.cnc_m_name, 0, 1)
+        cm_g.addWidget(QLabel("الارتباط بالقياس:"), 0, 2)
+        cm_g.addWidget(self.cnc_m_bracket, 0, 3)
+        cm_g.addWidget(QLabel("القشرة المرتبطة (إجبارية):"), 1, 0)
+        cm_g.addWidget(self.cnc_m_veneer, 1, 1)
+        cm_g.addWidget(QLabel("ملاحظات:"), 1, 2)
+        cm_g.addWidget(self.cnc_m_notes, 1, 3)
+        cm_g.addWidget(QLabel("صورة الباب:"), 2, 0)
+        cm_g.addWidget(cm_img_box, 2, 1, 1, 3)
+
+        cm_btns = QHBoxLayout()
+        cm_btns.setSpacing(8)
+        self.btn_cm_save = QPushButton("حفظ الموديل")
+        self.btn_cm_save.setObjectName("PrimaryBtn")
+        self.btn_cm_save.clicked.connect(self._save_cnc_model)
+        btn_cm_new = QPushButton("موديل جديد / مسح الحقول")
+        btn_cm_new.clicked.connect(self._reset_cnc_model_form)
+        self.btn_cm_del = QPushButton("حذف الموديل المحدد")
+        self.btn_cm_del.setStyleSheet(
+            "background:#FFF1F2; color:#BE123C; border:1px solid #FECDD3; border-radius:6px; padding:6px 12px; font-weight:700;"
+        )
+        self.btn_cm_del.clicked.connect(self._delete_cnc_model)
+        cm_btns.addWidget(self.btn_cm_save, 2)
+        cm_btns.addWidget(btn_cm_new, 1)
+        cm_btns.addWidget(self.btn_cm_del, 1)
+        cm_g.addLayout(cm_btns, 3, 0, 1, 4)
+
+        v_cnc.addWidget(cm_box)
+
+        self.cnc_models_table = QTableWidget(0, 5)
+        self.cnc_models_table.setHorizontalHeaderLabels(["صورة", "اسم الموديل", "القياس", "القشرة المرتبطة", "ملاحظات"])
+        self.cnc_models_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.cnc_models_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.cnc_models_table.verticalHeader().setDefaultSectionSize(48)
+        cm_hdr = self.cnc_models_table.horizontalHeader()
+        cm_hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        cm_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        cm_hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        cm_hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.cnc_models_table.setColumnWidth(0, 68)
+        self.cnc_models_table.setColumnWidth(2, 130)
+        self.cnc_models_table.cellClicked.connect(self._on_cnc_model_row_clicked)
+        v_cnc.addWidget(self.cnc_models_table, 1)
+        tabs.addTab(p_cnc, "5) موديلات CNC")
+
+        # Tab 6: Complete Door Preview & Calculator (Jarjooba + Covers + Veneer + Face + Other Material)
         p5 = QWidget()
         v5 = QVBoxLayout(p5)
         v5.setSpacing(8)
@@ -4868,7 +5617,138 @@ class WarehouseDialog(QDialog):
         self.pv_table.setColumnWidth(6, 105)
         self.pv_table.cellClicked.connect(self._on_pv_row_clicked)
         v5.addWidget(self.pv_table, 1)
-        tabs.addTab(p5, "5) معاينة وحاسبة الباب الكامل")
+        tabs.addTab(p5, "6) معاينة وحاسبة الباب الكامل")
+
+        # Tab 7: Jarjooba & Covers BOM Rules (Set mode + Per-meter standalone mode)
+        self._editing_trim_rule_id: Optional[int] = None
+        p_trim = QWidget()
+        v_trim = QVBoxLayout(p_trim)
+        v_trim.setSpacing(10)
+        v_trim.setContentsMargins(6, 8, 6, 6)
+
+        trim_info = QLabel(
+            "تحديد استهلاك القشرة (m²) للجراجيب والكفرات: "
+            "نظام الطقم يُستخدم عند تفعيل «مع الأبواب» (الجرجوب = 2 قائم + رأس، الكفرات = 4 قوائم + 2 رأس قصيرة)، "
+            "ونظام المتر يُستخدم للقطع المنفردة بدون أبواب أو عند إلغاء «مع الأبواب»."
+        )
+        trim_info.setWordWrap(True)
+        trim_info.setStyleSheet(
+            "background:#F0FDFA; border:1px solid #99F6E4; border-radius:8px; padding:8px; color:#134E4A; font-weight:700; font-size:12px;"
+        )
+        v_trim.addWidget(trim_info)
+
+        # Section 1: Set Rules (with doors)
+        set_box = QFrame()
+        set_box.setObjectName("PricingGrid")
+        set_lay = QVBoxLayout(set_box)
+        set_lay.setSpacing(8)
+        set_lay.setContentsMargins(10, 10, 10, 10)
+        set_hdr = QLabel("أولاً: نظام الطقم (مع الأبواب) — شرائح الطول")
+        set_hdr.setStyleSheet("font-weight:800; color:#0F172A; font-size:13px;")
+        set_lay.addWidget(set_hdr)
+
+        ts_form = QHBoxLayout()
+        ts_form.setSpacing(8)
+        self.trim_set_type = QComboBox()
+        self.trim_set_type.addItem("جرجوب (2 قائم + رأس)", "jarjooba")
+        self.trim_set_type.addItem("كفرات (4 قوائم + 2 رأس قصيرة)", "covers")
+        self.trim_set_maxlen = QDoubleSpinBox()
+        self.trim_set_maxlen.setRange(0.0, 1000.0)
+        self.trim_set_maxlen.setDecimals(1)
+        self.trim_set_maxlen.setSingleStep(5.0)
+        self.trim_set_maxlen.setSpecialValueText("مفتوح (فما فوق)")
+        self.trim_set_qty = QDoubleSpinBox()
+        self.trim_set_qty.setRange(0.01, 100.0)
+        self.trim_set_qty.setDecimals(3)
+        self.trim_set_qty.setSingleStep(0.25)
+        self.trim_set_qty.setValue(2.0)
+
+        btn_ts_save = QPushButton("حفظ / إضافة شريحة")
+        btn_ts_save.setObjectName("SaveBtn")
+        btn_ts_save.clicked.connect(self._save_trim_set_rule)
+        btn_ts_new = QPushButton("تفريغ")
+        btn_ts_new.clicked.connect(self._reset_trim_set_form)
+
+        ts_form.addWidget(QLabel("النوع:"))
+        ts_form.addWidget(self.trim_set_type)
+        ts_form.addWidget(QLabel("حتى طول (سم):"))
+        ts_form.addWidget(self.trim_set_maxlen)
+        ts_form.addWidget(QLabel("القشرة (م² / طقم):"))
+        ts_form.addWidget(self.trim_set_qty)
+        ts_form.addWidget(btn_ts_save)
+        ts_form.addWidget(btn_ts_new)
+        set_lay.addLayout(ts_form)
+
+        self.trim_set_table = QTableWidget(0, 4)
+        self.trim_set_table.setHorizontalHeaderLabels(["المعرف", "النوع", "شريحة الطول", "القشرة (م² / طقم)"])
+        self.trim_set_table.setColumnHidden(0, True)
+        self.trim_set_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.trim_set_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.trim_set_table.verticalHeader().setVisible(False)
+        self.trim_set_table.verticalHeader().setDefaultSectionSize(28)
+        self.trim_set_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.trim_set_table.cellClicked.connect(self._on_trim_set_row_clicked)
+        set_lay.addWidget(self.trim_set_table, 1)
+
+        ts_foot = QHBoxLayout()
+        btn_ts_del = QPushButton("حذف الشريحة المحددة")
+        btn_ts_del.setObjectName("DeleteBtn")
+        btn_ts_del.clicked.connect(self._delete_trim_set_rule)
+        btn_ts_reset = QPushButton("إعادة القيم الافتراضية")
+        btn_ts_reset.clicked.connect(self._reset_trim_bom_defaults)
+        ts_foot.addWidget(btn_ts_del)
+        ts_foot.addStretch(1)
+        ts_foot.addWidget(btn_ts_reset)
+        set_lay.addLayout(ts_foot)
+        v_trim.addWidget(set_box, 1)
+
+        # Section 2: Per-meter standalone rules
+        m_box = QFrame()
+        m_box.setObjectName("PricingGrid")
+        m_lay = QVBoxLayout(m_box)
+        m_lay.setSpacing(8)
+        m_lay.setContentsMargins(10, 10, 10, 10)
+        m_hdr = QLabel("ثانياً: نظام القطعة المنفردة (بالمتر — بدون أبواب أو عند إلغاء «مع الأبواب»)")
+        m_hdr.setStyleSheet("font-weight:800; color:#0F172A; font-size:13px;")
+        m_lay.addWidget(m_hdr)
+
+        m_row = QHBoxLayout()
+        m_row.setSpacing(10)
+        self.trim_jar_meter_sp = QDoubleSpinBox()
+        self.trim_jar_meter_sp.setRange(0.01, 10.0)
+        self.trim_jar_meter_sp.setDecimals(3)
+        self.trim_jar_meter_sp.setSingleStep(0.05)
+        self.trim_jar_meter_sp.setValue(0.4)
+        self.trim_jar_meter_sp.valueChanged.connect(self._update_trim_meter_example)
+
+        self.trim_cov_meter_sp = QDoubleSpinBox()
+        self.trim_cov_meter_sp.setRange(0.01, 10.0)
+        self.trim_cov_meter_sp.setDecimals(3)
+        self.trim_cov_meter_sp.setSingleStep(0.05)
+        self.trim_cov_meter_sp.setValue(0.3)
+        self.trim_cov_meter_sp.valueChanged.connect(self._update_trim_meter_example)
+
+        btn_m_save = QPushButton("حفظ معاملات المتر")
+        btn_m_save.setObjectName("SaveBtn")
+        btn_m_save.clicked.connect(self._save_trim_meter_rates)
+
+        m_row.addWidget(QLabel("الجرجوب المنفرد (م² لكل متر طول):"))
+        m_row.addWidget(self.trim_jar_meter_sp)
+        m_row.addWidget(QLabel("الكفر المنفرد (م² لكل متر طول):"))
+        m_row.addWidget(self.trim_cov_meter_sp)
+        m_row.addWidget(btn_m_save)
+        m_row.addStretch(1)
+        m_lay.addLayout(m_row)
+
+        self.lbl_trim_meter_ex = QLabel("")
+        self.lbl_trim_meter_ex.setWordWrap(True)
+        self.lbl_trim_meter_ex.setStyleSheet(
+            "background:#F8FAFC; border:1px solid #CBD5E1; border-radius:6px; padding:7px; color:#334155; font-size:12px;"
+        )
+        m_lay.addWidget(self.lbl_trim_meter_ex)
+        v_trim.addWidget(m_box)
+
+        tabs.addTab(p_trim, "7) تركيبة الجراجيب والكفرات")
 
         layout.addWidget(tabs, 1)
         self._item_meta: dict[str, tuple[str, float, str, str, str, str]] = {}
@@ -4908,10 +5788,16 @@ class WarehouseDialog(QDialog):
             self.in_item_code.setText(self._item_codes.get(nm, ""))
             self.in_default_veneer.setCurrentText(dven)
             self.in_default_edge.setCurrentText(dedge)
+            if kind == "edge_band":
+                linked_vs = self.db.find_veneers_linked_to_edge_band(nm)
+                self.in_edge_veneer_ro.setText("، ".join(linked_vs) if linked_vs else "غير مربوط")
+            else:
+                self.in_edge_veneer_ro.setText("غير مربوط")
             self._set_mat_image_preview(self._item_images.get(nm, ""))
         else:
             self.in_name.setCurrentText(nm)
             self.in_item_code.clear()
+            self.in_edge_veneer_ro.setText("غير مربوط")
             self._set_mat_image_preview("")
         self.in_qty.setValue(0)
         self.in_notes.clear()
@@ -5132,7 +6018,8 @@ class WarehouseDialog(QDialog):
             mat_dir = IMAGES_DIR / "materials"
             dest = compress_image_to_local_jpeg(p, mat_dir, prefix="mat", max_dim=800, max_bytes=80 * 1024)
             self._set_mat_image_preview(dest)
-        except Exception:
+        except Exception as e:
+            print(f"[warehouse] image compress failed for {p}: {e}")
             self._set_mat_image_preview(p)
 
     def _set_mat_image_preview(self, path: str) -> None:
@@ -5165,12 +6052,21 @@ class WarehouseDialog(QDialog):
             else:
                 btn.setStyleSheet("background:#FFFFFF; color:#334155; border:1px solid #CBD5E1; border-radius:6px;")
         is_face = kind in ("face_large", "face_small")
+        show_veneer_link = is_face
         show_edge = is_face or kind == "veneer"
+        show_edge_ro = (kind == "edge_band")
         show_img = kind in ("veneer", "edge_band", "face_large", "face_small")
-        self.lbl_in_default_veneer.setVisible(is_face)
-        self.in_default_veneer.setVisible(is_face)
+        self.lbl_in_default_veneer.setVisible(show_veneer_link)
+        self.in_default_veneer.setVisible(show_veneer_link)
         self.lbl_in_default_edge.setVisible(show_edge)
         self.in_default_edge.setVisible(show_edge)
+        self.lbl_in_edge_veneer_ro.setVisible(show_edge_ro)
+        self.in_edge_veneer_ro.setVisible(show_edge_ro)
+        if show_edge_ro:
+            cur_nm = self.in_name.currentText().strip()
+            matched_nm = self._find_incoming_item_match(cur_nm, kind) if cur_nm else None
+            linked_vs = self.db.find_veneers_linked_to_edge_band(matched_nm or cur_nm) if (matched_nm or cur_nm) else []
+            self.in_edge_veneer_ro.setText("، ".join(linked_vs) if linked_vs else "غير مربوط")
         self.lbl_in_img.setVisible(show_img)
         self.in_img_box.setVisible(show_img)
         if not self.in_name.currentText().strip():
@@ -5199,9 +6095,15 @@ class WarehouseDialog(QDialog):
             self.in_item_code.setText(self._item_codes.get(matched_nm, ""))
             self.in_default_veneer.setCurrentText(dven)
             self.in_default_edge.setCurrentText(dedge)
+            if mkind == "edge_band":
+                linked_vs = self.db.find_veneers_linked_to_edge_band(matched_nm)
+                self.in_edge_veneer_ro.setText("، ".join(linked_vs) if linked_vs else "غير مربوط")
             self._set_mat_image_preview(self._item_images.get(matched_nm, ""))
         else:
             self.in_item_code.clear()
+            if kind == "edge_band":
+                linked_vs = self.db.find_veneers_linked_to_edge_band(nm) if nm.strip() else []
+                self.in_edge_veneer_ro.setText("، ".join(linked_vs) if linked_vs else "غير مربوط")
             self._set_mat_image_preview("")
         self._refresh_link_notices()
         self._refresh_incoming_remaining_bar()
@@ -5213,6 +6115,7 @@ class WarehouseDialog(QDialog):
         self.in_notes.clear()
         self.in_default_veneer.setCurrentText("")
         self.in_default_edge.setCurrentText("")
+        self.in_edge_veneer_ro.setText("غير مربوط")
         self._dismissed_ven_link = ""
         self._dismissed_edge_link = ""
         self._set_mat_image_preview("")
@@ -5261,14 +6164,23 @@ class WarehouseDialog(QDialog):
         for rid, dv, de in all_links:
             dv_s, de_s = str(dv or "").strip(), str(de or "").strip()
             upd_dv, upd_de = dv_s, de_s
-            if dv_s and (dv_s.lower() == old_nm.lower() or (old_ven and dv_s.lower() == old_ven)):
+            if dv_s and (dv_s.lower() == old_nm.lower() or (old_ven and extract_veneer_color_name(dv_s).lower() == old_ven)):
                 upd_dv = new_ven
-            if de_s and (de_s.lower() == old_nm.lower() or (old_edg and de_s.lower() == old_edg)):
+            if de_s and (de_s.lower() == old_nm.lower() or (old_edg and extract_edge_band_name(de_s).lower() == old_edg)):
                 upd_de = new_edg
             if upd_dv != dv_s or upd_de != de_s:
                 self.db.cur.execute(
                     "UPDATE warehouse_items SET default_veneer=?, default_edge_band=?, updated_at=? WHERE id=?",
                     (upd_dv, upd_de, now_ts, rid),
+                )
+
+        # Keep CNC models linked to renamed veneer in sync
+        for cm_id, cm_dv in self.db.cur.execute("SELECT id, COALESCE(default_veneer,'') FROM cnc_models").fetchall():
+            cm_dv_s = str(cm_dv or "").strip()
+            if cm_dv_s and (cm_dv_s.lower() == old_nm.lower() or (old_ven and extract_veneer_color_name(cm_dv_s).lower() == old_ven)):
+                self.db.cur.execute(
+                    "UPDATE cnc_models SET default_veneer=?, updated_at=? WHERE id=?",
+                    (new_ven, now_ts, cm_id),
                 )
 
         self.db.conn.commit()
@@ -5475,10 +6387,11 @@ class WarehouseDialog(QDialog):
     def _refresh_link_notices(self) -> None:
         kind = str(self.in_kind.currentData() or "shared")
         is_face = kind in ("face_large", "face_small")
+        show_veneer_link = is_face
         show_edge = is_face or kind == "veneer"
 
         # Veneer link box
-        ven_txt = self.in_default_veneer.currentText().strip() if is_face else ""
+        ven_txt = self.in_default_veneer.currentText().strip() if show_veneer_link else ""
         if ven_txt:
             found_v = self.db.find_veneer_item_by_color(ven_txt)
             if found_v:
@@ -5552,10 +6465,16 @@ class WarehouseDialog(QDialog):
                 return
             nm, unit, min_a, cat, ikind = format_edge_band_item_name(raw), "m", 70.0, "shared", "edge_band"
 
+        now_ts = now_iso_utc()
+        self.db.clear_tombstone("warehouseItems", nm)
         self.db.cur.execute(
-            "INSERT OR IGNORE INTO warehouse_items (name, unit, incoming_qty, consumed_qty, min_alert, category, item_kind, notes) "
-            "VALUES (?,?,0,0,?,?,?,?)",
-            (nm, unit, min_a, cat, ikind, "إنشاء بطاقة تلقائي من نافذة الربط"),
+            "INSERT OR IGNORE INTO warehouse_items (name, unit, incoming_qty, consumed_qty, min_alert, category, item_kind, notes, updated_at) "
+            "VALUES (?,?,0,0,?,?,?,?,?)",
+            (nm, unit, min_a, cat, ikind, "إنشاء بطاقة تلقائي من نافذة الربط", now_ts),
+        )
+        self.db.cur.execute(
+            "UPDATE warehouse_items SET updated_at=? WHERE name=? AND COALESCE(updated_at,'')=''",
+            (now_ts, nm),
         )
         self.db.conn.commit()
         self._reload()
@@ -5577,9 +6496,11 @@ class WarehouseDialog(QDialog):
             self.edge_quick_qty.setValue(0)
 
         dt = self.in_date.text().strip() or str(date.today())
+        now_ts = now_iso_utc()
+        self.db.clear_tombstone("warehouseItems", nm)
         self.db.cur.execute(
-            "UPDATE warehouse_items SET incoming_qty = incoming_qty + ? WHERE name=?",
-            (qty, nm),
+            "UPDATE warehouse_items SET incoming_qty = incoming_qty + ?, updated_at=? WHERE name=?",
+            (qty, now_ts, nm),
         )
         self.db.cur.execute(
             "INSERT INTO warehouse_movements (item_name, move_type, qty, move_date, ref_order_no, category, notes) "
@@ -5736,15 +6657,21 @@ class WarehouseDialog(QDialog):
             if k_mv and k_mv not in self._latest_movements:
                 self._latest_movements[k_mv] = (str(mv_dt or ""), str(mv_tp or ""), _to_float(mv_qty))
 
+        self.in_default_veneer.addItem("")
         for c in self.db.get_veneer_color_options():
             self.in_default_veneer.addItem(c)
         if cur_dven:
             self.in_default_veneer.setCurrentText(cur_dven)
+        else:
+            self.in_default_veneer.setCurrentText("")
 
+        self.in_default_edge.addItem("")
         for eb in self.db.get_edge_band_options():
             self.in_default_edge.addItem(eb)
         if cur_dedge:
             self.in_default_edge.setCurrentText(cur_dedge)
+        else:
+            self.in_default_edge.setCurrentText("")
         self.in_default_veneer.blockSignals(False)
         self.in_default_edge.blockSignals(False)
 
@@ -5801,10 +6728,14 @@ class WarehouseDialog(QDialog):
             link_parts: list[str] = []
             if code_s:
                 link_parts.append(f"كود: {code_s}")
-            if dven_s:
-                link_parts.append(f"قشرة: {dven_s}")
-            if dedge_s:
-                link_parts.append(f"شريط: {dedge_s}")
+            if kind == "edge_band":
+                linked_vs = self.db.find_veneers_linked_to_edge_band(nm_s)
+                link_parts.append(f"قشرة: {'، '.join(linked_vs)}" if linked_vs else "غير مربوط")
+            else:
+                if dven_s:
+                    link_parts.append(f"قشرة: {dven_s}")
+                if dedge_s:
+                    link_parts.append(f"شريط: {dedge_s}")
             link_txt = " · ".join(link_parts) if link_parts else "—"
 
             approx_txt = self._fmt_cap_display(kind, nm_s, item_door_caps.get(nm_s, {}), rem)
@@ -5884,6 +6815,7 @@ class WarehouseDialog(QDialog):
         depleted_items: list[tuple[str, float, str]] = []
         near_low_items: list[tuple[str, float, str]] = []
         unlinked_faces: list[str] = []
+        unlinked_edges: list[str] = []
         missing_edge: list[str] = []
         missing_images: list[str] = []
         core_bottleneck: Optional[tuple[str, float, str, int]] = None
@@ -5899,7 +6831,9 @@ class WarehouseDialog(QDialog):
             img_s = self._item_images.get(nm_s, "")
             if kind in ("face_large", "face_small") and not dven_s.strip():
                 unlinked_faces.append(nm_s)
-            if kind in ("face_large", "face_small", "veneer") and not dedge_s.strip():
+            if kind == "edge_band" and not self.db.find_veneers_linked_to_edge_band(nm_s):
+                unlinked_edges.append(nm_s)
+            if kind in ("veneer", "face_large", "face_small") and not dedge_s.strip():
                 missing_edge.append(nm_s)
             if kind in ("face_large", "face_small", "veneer", "edge_band") and not img_s.strip():
                 missing_images.append(nm_s)
@@ -5939,13 +6873,16 @@ class WarehouseDialog(QDialog):
                 "padding:7px 10px; font-weight:700; color:#334155; font-size:12px;"
             )
 
-        setup_unique = set(unlinked_faces + missing_edge + missing_images)
-        self._first_setup_issue_item = (unlinked_faces or missing_edge or missing_images or [""])[0]
+        setup_unique = set(unlinked_faces + missing_edge + unlinked_edges + missing_images)
+        self._first_setup_issue_item = (unlinked_faces or missing_edge or unlinked_edges or missing_images or [""])[0]
         if unlinked_faces:
             s_sub = f"{len(unlinked_faces)} وجه جاهز بدون قشرة مرتبطة"
             s_bg, s_brd, s_fg = "#FFFBEB", "#FDE68A", "#92400E"
         elif missing_edge:
-            s_sub = f"{len(missing_edge)} صنف بدون شريط حافة مرتبط"
+            s_sub = f"{len(missing_edge)} قشرة/وجه بدون شريط حافة مرتبط"
+            s_bg, s_brd, s_fg = "#FFFBEB", "#FDE68A", "#92400E"
+        elif unlinked_edges:
+            s_sub = f"{len(unlinked_edges)} شريط حافة غير مربوط بقشرة"
             s_bg, s_brd, s_fg = "#F0F9FF", "#BAE6FD", "#075985"
         elif missing_images:
             s_sub = f"{len(missing_images)} صنف بدون صورة للفاتورة"
@@ -5984,6 +6921,274 @@ class WarehouseDialog(QDialog):
             self.lbl_crit_banner.setText(f"⚠️ تنبيه مخزن حرج ({len(low_items)} مادة): {txt}")
         else:
             self.crit_bar.setVisible(False)
+        if hasattr(self, "cnc_models_table"):
+            self._reload_cnc_models()
+        if hasattr(self, "trim_set_table"):
+            self._reload_trim_bom_tab()
+
+    def _choose_cnc_model_image(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(
+            self, "اختر صورة باب موديل CNC", "", "صور (*.jpg *.jpeg *.png *.bmp *.webp);;كل الملفات (*.*)"
+        )
+        if not p:
+            return
+        try:
+            cm_dir = IMAGES_DIR / "cnc_models"
+            dest = compress_image_to_local_jpeg(p, cm_dir, prefix="cnc", max_dim=800, max_bytes=80 * 1024)
+            self._set_cnc_model_image_preview(dest, cleared=False)
+        except Exception as e:
+            print(f"[cnc_models] image compress failed for {p}: {e}")
+            self._set_cnc_model_image_preview(p, cleared=False)
+
+    def _set_cnc_model_image_preview(self, path: str, cleared: bool = False) -> None:
+        self._cnc_model_image_path = str(path or "").strip()
+        self._cnc_model_clear_image = bool(cleared and not self._cnc_model_image_path)
+        if self._cnc_model_image_path and os.path.exists(self._cnc_model_image_path):
+            pix = QPixmap(self._cnc_model_image_path).scaled(
+                54, 54, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+            self.cnc_m_img_preview.setPixmap(pix)
+            self.cnc_m_img_status.setText(f"تم إرفاق: {os.path.basename(self._cnc_model_image_path)}")
+            self.btn_cm_clr_img.setVisible(True)
+        else:
+            self.cnc_m_img_preview.setPixmap(QPixmap())
+            self.cnc_m_img_preview.setText("لا توجد\nصورة")
+            self.cnc_m_img_status.setText("اختياري: صورة الباب (تظهر تلقائياً في أسفل الفاتورة عند اختيار الموديل)")
+            self.btn_cm_clr_img.setVisible(False)
+
+    def _reload_cnc_models(self) -> None:
+        cur_v = self.cnc_m_veneer.currentText().strip()
+        self.cnc_m_veneer.blockSignals(True)
+        self.cnc_m_veneer.clear()
+        self.cnc_m_veneer.addItem("— اختر القشرة من المخزن —", "")
+        for v_opt in self.db.get_veneer_color_options():
+            self.cnc_m_veneer.addItem(v_opt, v_opt)
+        if cur_v:
+            idx_v = self.cnc_m_veneer.findData(cur_v)
+            if idx_v >= 0:
+                self.cnc_m_veneer.setCurrentIndex(idx_v)
+        self.cnc_m_veneer.blockSignals(False)
+
+        rows = self.db.get_cnc_models()
+        self.tabs.setTabText(4, f"5) موديلات CNC ({len(rows)})")
+        self.cnc_models_table.setRowCount(len(rows))
+        for r_idx, (nm, br, dven, img_p, notes, _upd) in enumerate(rows):
+            img_lbl = QLabel()
+            img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            if img_p and os.path.exists(str(img_p)):
+                pix = QPixmap(str(img_p)).scaled(
+                    42, 42, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+                )
+                img_lbl.setPixmap(pix)
+            else:
+                img_lbl.setText("—")
+                img_lbl.setStyleSheet("color:#94A3B8; font-size:11px;")
+            self.cnc_models_table.setCellWidget(r_idx, 0, img_lbl)
+            br_lbl = "عالي (216+)" if str(br) == "large" else "ناصي (≤215)"
+            for c_idx, val in ((1, nm), (2, br_lbl), (3, dven), (4, notes)):
+                it = QTableWidgetItem(str(val or ""))
+                if c_idx == 2:
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    it.setForeground(QColor("#0369A1") if str(br) == "large" else QColor("#047857"))
+                self.cnc_models_table.setItem(r_idx, c_idx, it)
+
+    def _on_cnc_model_row_clicked(self, row: int, _col: int) -> None:
+        it = self.cnc_models_table.item(row, 1)
+        if not it:
+            return
+        nm = it.text().strip()
+        found = self.db.cur.execute(
+            "SELECT name, COALESCE(size_bracket,'large'), COALESCE(default_veneer,''), "
+            "COALESCE(image_path,''), COALESCE(notes,'') FROM cnc_models WHERE name=?",
+            (nm,),
+        ).fetchone()
+        if not found:
+            return
+        self._editing_cnc_model_name = str(found[0])
+        self.cnc_m_name.setText(str(found[0]))
+        idx_b = self.cnc_m_bracket.findData(str(found[1] or "large"))
+        self.cnc_m_bracket.setCurrentIndex(idx_b if idx_b >= 0 else 0)
+        idx_v = self.cnc_m_veneer.findData(str(found[2] or ""))
+        self.cnc_m_veneer.setCurrentIndex(idx_v if idx_v >= 0 else 0)
+        self.cnc_m_notes.setText(str(found[4] or ""))
+        self._set_cnc_model_image_preview(str(found[3] or ""), cleared=False)
+
+    def _reset_cnc_model_form(self) -> None:
+        self._editing_cnc_model_name = ""
+        self.cnc_m_name.clear()
+        self.cnc_m_bracket.setCurrentIndex(0)
+        self.cnc_m_veneer.setCurrentIndex(0)
+        self.cnc_m_notes.clear()
+        self._set_cnc_model_image_preview("", cleared=False)
+        self.cnc_m_name.setFocus()
+
+    def _save_cnc_model(self) -> None:
+        nm = self.cnc_m_name.text().strip()
+        br = str(self.cnc_m_bracket.currentData() or "")
+        ven = str(self.cnc_m_veneer.currentData() or "")
+        notes = self.cnc_m_notes.text().strip()
+        try:
+            saved_nm = self.db.save_cnc_model(
+                name=nm,
+                size_bracket=br,
+                default_veneer=ven,
+                image_path=self._cnc_model_image_path or None,
+                notes=notes,
+                old_name=self._editing_cnc_model_name,
+                clear_image=self._cnc_model_clear_image,
+            )
+            self._reset_cnc_model_form()
+            self._reload_cnc_models()
+            QMessageBox.information(self, "تم", f"تم حفظ موديل CNC «{saved_nm}» بنجاح.")
+        except ValueError as e:
+            QMessageBox.warning(self, "تنبيه", str(e))
+        except Exception as e:
+            QMessageBox.critical(self, "خطأ", f"تعذر حفظ الموديل: {e}")
+
+    def _delete_cnc_model(self) -> None:
+        nm = self._editing_cnc_model_name or self.cnc_m_name.text().strip()
+        if not nm:
+            r = self.cnc_models_table.currentRow()
+            it = self.cnc_models_table.item(r, 1) if r >= 0 else None
+            nm = it.text().strip() if it else ""
+        if not nm:
+            QMessageBox.warning(self, "تنبيه", "اختر موديل CNC من الجدول أولاً.")
+            return
+        if QMessageBox.question(self, "حذف", f"حذف موديل CNC «{nm}»؟") == QMessageBox.StandardButton.Yes:
+            self.db.delete_cnc_model(nm)
+            self._reset_cnc_model_form()
+            self._reload_cnc_models()
+
+    def _update_trim_meter_example(self) -> None:
+        if not hasattr(self, "lbl_trim_meter_ex"):
+            return
+        jr = self.trim_jar_meter_sp.value()
+        kr = self.trim_cov_meter_sp.value()
+        j_ex = round(100 * 3.0 * jr, 2)
+        k_ex = round(100 * 3.0 * kr, 2)
+        self.lbl_trim_meter_ex.setText(
+            f"مثال توضيحي (طول 300 سم × 100 قطعة منفردة):  "
+            f"الجرجوب = {j_ex:g} م² ({jr:g} م²/م)  |  الكفرات = {k_ex:g} م² ({kr:g} م²/م)"
+        )
+
+    def _reload_trim_bom_tab(self) -> None:
+        all_rows = self.db.get_trim_bom_rules()
+        set_rows = [r for r in all_rows if r[2] == "set"]
+        self.trim_set_table.setRowCount(0)
+        for rid, ttype, _cmode, mlen, vqty, _suid, _upd in set_rows:
+            r_idx = self.trim_set_table.rowCount()
+            self.trim_set_table.insertRow(r_idx)
+            t_lbl = "جرجوب (2 قائم + رأس)" if ttype == "jarjooba" else "كفرات (4 قوائم + 2 رأس قصيرة)"
+            l_lbl = "مفتوح (أكبر من آخر شريحة)" if mlen <= 0 else f"حتى {mlen:g} سم"
+            self.trim_set_table.setItem(r_idx, 0, QTableWidgetItem(str(rid)))
+            self.trim_set_table.setItem(r_idx, 1, QTableWidgetItem(t_lbl))
+            self.trim_set_table.setItem(r_idx, 2, QTableWidgetItem(l_lbl))
+            self.trim_set_table.setItem(r_idx, 3, QTableWidgetItem(f"{vqty:g} م²"))
+
+        jr = self.db.lookup_trim_meter_rate("jarjooba")
+        kr = self.db.lookup_trim_meter_rate("covers")
+        self.trim_jar_meter_sp.blockSignals(True)
+        self.trim_cov_meter_sp.blockSignals(True)
+        self.trim_jar_meter_sp.setValue(jr)
+        self.trim_cov_meter_sp.setValue(kr)
+        self.trim_jar_meter_sp.blockSignals(False)
+        self.trim_cov_meter_sp.blockSignals(False)
+        self._update_trim_meter_example()
+
+        # Sync Tab 4 summary label & Tab 6 jar/cov combo labels dynamically
+        if hasattr(self, "lbl_acc_ref"):
+            jar_s = " | ".join(
+                f"{'أعلى من السابق' if r[3] <= 0 else f'{r[3]:g}'}←{r[4]:g}m²"
+                for r in set_rows if r[1] == "jarjooba"
+            )
+            cov_s = " | ".join(
+                f"{'أعلى من السابق' if r[3] <= 0 else f'{r[3]:g}'}←{r[4]:g}m²"
+                for r in set_rows if r[1] == "covers"
+            )
+            self.lbl_acc_ref.setText(
+                f"ملحقات PVC (من تبويب 7):  • الجراجيب (طقم مع الأبواب): {jar_s}   "
+                f"• الكفرات (طقم مع الأبواب): {cov_s}   "
+                f"• القطعة المنفردة (بالمتر): الجرجوب = الطول(م)×{jr:g}×العدد  |  الكفرات = الطول(م)×{kr:g}×العدد"
+            )
+        if hasattr(self, "calc_jar_len"):
+            for i in range(self.calc_jar_len.count()):
+                v_cm = _to_float(self.calc_jar_len.itemData(i) or 0)
+                if v_cm > 0:
+                    self.calc_jar_len.setItemText(i, f"{v_cm:g} ({self.db.lookup_trim_set_veneer('jarjooba', v_cm):g} م²)")
+        if hasattr(self, "calc_cov_len"):
+            for i in range(self.calc_cov_len.count()):
+                v_cm = _to_float(self.calc_cov_len.itemData(i) or 0)
+                if v_cm > 0:
+                    self.calc_cov_len.setItemText(i, f"{v_cm:g} ({self.db.lookup_trim_set_veneer('covers', v_cm):g} م²)")
+
+    def _on_trim_set_row_clicked(self, row: int, _col: int) -> None:
+        id_it = self.trim_set_table.item(row, 0)
+        if not id_it:
+            return
+        rid = _to_int(id_it.text())
+        for r in self.db.get_trim_bom_rules(calc_mode="set"):
+            if r[0] == rid:
+                self._editing_trim_rule_id = rid
+                idx = self.trim_set_type.findData(r[1])
+                if idx >= 0:
+                    self.trim_set_type.setCurrentIndex(idx)
+                self.trim_set_maxlen.setValue(r[3])
+                self.trim_set_qty.setValue(r[4])
+                return
+
+    def _reset_trim_set_form(self) -> None:
+        self._editing_trim_rule_id = None
+        self.trim_set_maxlen.setValue(0.0)
+        self.trim_set_qty.setValue(2.0)
+
+    def _save_trim_set_rule(self) -> None:
+        try:
+            ttype = str(self.trim_set_type.currentData() or "jarjooba")
+            self.db.save_trim_bom_rule(
+                trim_type=ttype,
+                calc_mode="set",
+                max_length_cm=self.trim_set_maxlen.value(),
+                veneer_qty=self.trim_set_qty.value(),
+                rule_id=self._editing_trim_rule_id,
+            )
+            self._reset_trim_set_form()
+            self._reload_trim_bom_tab()
+            self._update_preview_tab()
+            QMessageBox.information(self, "تم", "تم حفظ شريحة الطقم بنجاح.")
+        except Exception as e:
+            QMessageBox.warning(self, "تنبيه", str(e))
+
+    def _delete_trim_set_rule(self) -> None:
+        r = self.trim_set_table.currentRow()
+        it = self.trim_set_table.item(r, 0) if r >= 0 else None
+        if not it:
+            QMessageBox.warning(self, "تنبيه", "اختر شريحة من الجدول أولاً.")
+            return
+        rid = _to_int(it.text())
+        if QMessageBox.question(self, "حذف", "حذف الشريحة المحددة؟") == QMessageBox.StandardButton.Yes:
+            try:
+                self.db.delete_trim_bom_rule(rid)
+                self._reset_trim_set_form()
+                self._reload_trim_bom_tab()
+                self._update_preview_tab()
+            except Exception as e:
+                QMessageBox.warning(self, "تنبيه", str(e))
+
+    def _save_trim_meter_rates(self) -> None:
+        try:
+            self.db.save_trim_bom_rule("jarjooba", "meter", 0.0, self.trim_jar_meter_sp.value())
+            self.db.save_trim_bom_rule("covers", "meter", 0.0, self.trim_cov_meter_sp.value())
+            self._reload_trim_bom_tab()
+            QMessageBox.information(self, "تم", "تم حفظ معاملات المتر للقطع المنفردة بنجاح.")
+        except Exception as e:
+            QMessageBox.warning(self, "تنبيه", str(e))
+
+    def _reset_trim_bom_defaults(self) -> None:
+        if QMessageBox.question(self, "تأكيد", "إعادة جميع قواعد الجراجيب والكفرات إلى القيم الافتراضية؟") == QMessageBox.StandardButton.Yes:
+            self.db.reset_trim_bom_rules()
+            self._reset_trim_set_form()
+            self._reload_trim_bom_tab()
+            self._update_preview_tab()
 
     def _add_incoming(self) -> None:
         raw_nm = self.in_name.currentText().strip()
@@ -5998,22 +7203,22 @@ class WarehouseDialog(QDialog):
             return
 
         if kind == "veneer":
-            nm = format_veneer_item_name(raw_nm)
+            nm = matched_existing if matched_existing else format_veneer_item_name(raw_nm)
             cat = "cnc"
         elif kind == "edge_band":
-            nm = format_edge_band_item_name(raw_nm)
+            nm = matched_existing if matched_existing else format_edge_band_item_name(raw_nm)
             cat = "shared"
         elif kind == "face_large":
-            nm = format_face_item_name(raw_nm, "large")
+            nm = matched_existing if matched_existing else format_face_item_name(raw_nm, "large")
             cat = "imported"
         elif kind == "face_small":
-            nm = format_face_item_name(raw_nm, "small")
+            nm = matched_existing if matched_existing else format_face_item_name(raw_nm, "small")
             cat = "imported"
         elif kind == "mdf":
-            nm = raw_nm
+            nm = matched_existing if matched_existing else raw_nm
             cat = "cnc"
         else:
-            nm = raw_nm
+            nm = matched_existing if matched_existing else raw_nm
             cat = "shared"
 
         default_veneer = (
@@ -6023,7 +7228,7 @@ class WarehouseDialog(QDialog):
         )
         default_edge = (
             self.in_default_edge.currentText().strip()
-            if kind in ("veneer", "face_large", "face_small")
+            if kind in ("face_large", "face_small", "veneer")
             else ""
         )
         default_unit = "m2" if kind == "veneer" else ("m" if kind == "edge_band" else "قطعة")
@@ -6039,18 +7244,69 @@ class WarehouseDialog(QDialog):
         )
 
         ex = self.db.cur.execute(
-            "SELECT id, incoming_qty, min_alert, COALESCE(default_veneer,''), COALESCE(default_edge_band,''), COALESCE(image_path,'') FROM warehouse_items WHERE name=?",
+            "SELECT id, incoming_qty, min_alert, COALESCE(default_veneer,''), COALESCE(default_edge_band,''), "
+            "COALESCE(image_path,''), COALESCE(item_code,'') FROM warehouse_items WHERE name=?",
             (nm,),
         ).fetchone()
+        eff_dven = default_veneer if default_veneer else (str(ex[3] or "").strip() if ex else "")
+        eff_dedge = default_edge if default_edge else (str(ex[4] or "").strip() if ex else "")
+
+        if kind == "veneer":
+            if not eff_dedge:
+                QMessageBox.warning(
+                    self,
+                    "ربط إجباري",
+                    "يجب اختيار الشريط المرتبط بهذه القشرة قبل الحفظ (أضف الشريط أولاً ثم اربطه من بطاقة القشرة).",
+                )
+                return
+            if not self.db.find_edge_band_item(eff_dedge):
+                QMessageBox.warning(
+                    self,
+                    "ربط إجباري",
+                    f"الشريط «{eff_dedge}» غير موجود حالياً في المخزن. اختر شريطاً معرفاً من القائمة.",
+                )
+                return
+        elif kind in ("face_large", "face_small"):
+            if not eff_dven:
+                QMessageBox.warning(
+                    self,
+                    "ربط إجباري",
+                    "يجب اختيار القشرة المرتبطة بهذا الوجه الجاهز قبل الحفظ.",
+                )
+                return
+            if not self.db.find_veneer_item_by_color(eff_dven):
+                QMessageBox.warning(
+                    self,
+                    "ربط إجباري",
+                    f"القشرة «{eff_dven}» غير موجودة حالياً في المخزن كنوع قشرة.",
+                )
+                return
+            if not eff_dedge:
+                QMessageBox.warning(
+                    self,
+                    "ربط إجباري",
+                    "يجب اختيار الشريط المرتبط بهذا الوجه الجاهز قبل الحفظ.",
+                )
+                return
+            if not self.db.find_edge_band_item(eff_dedge):
+                QMessageBox.warning(
+                    self,
+                    "ربط إجباري",
+                    f"الشريط «{eff_dedge}» غير موجود حالياً في المخزن. اختر شريطاً معرفاً من القائمة.",
+                )
+                return
+
         now_ts = now_iso_utc()
         self.db.clear_tombstone("warehouseItems", nm)
         if ex:
             new_min = min_a if min_a > 0 else _to_float(ex[2])
-            new_dven = default_veneer if default_veneer else str(ex[3] or "")
-            new_dedge = default_edge if default_edge else str(ex[4] or "")
+            new_dven = eff_dven if kind in ("face_large", "face_small") else ""
+            new_dedge = eff_dedge if kind in ("face_large", "face_small", "veneer") else ""
+            new_img = save_img if save_img else str(ex[5] or "")
+            new_code = item_code if item_code else str(ex[6] or "")
             self.db.cur.execute(
                 "UPDATE warehouse_items SET unit=?, incoming_qty=?, min_alert=?, category=?, item_kind=?, default_veneer=?, default_edge_band=?, image_path=?, item_code=?, updated_at=? WHERE id=?",
-                (unit, _to_float(ex[1]) + max(0.0, qty), new_min, cat, kind, new_dven, new_dedge, save_img, item_code, now_ts, ex[0]),
+                (unit, _to_float(ex[1]) + max(0.0, qty), new_min, cat, kind, new_dven, new_dedge, new_img, new_code, now_ts, ex[0]),
             )
         else:
             self.db.cur.execute(
@@ -6059,10 +7315,11 @@ class WarehouseDialog(QDialog):
                 (nm, unit, max(0.0, qty), 0.0, min_a, cat, kind, default_veneer, default_edge, save_img, item_code, notes, now_ts),
             )
         if qty > 0:
+            suid_in = f"whm-in-{secrets.token_hex(5)}"
             self.db.cur.execute(
-                "INSERT INTO warehouse_movements (item_name, move_type, qty, move_date, ref_order_no, category, notes) "
-                "VALUES (?,?,?,?,?,?,?)",
-                (nm, "وارد", qty, dt, "", cat, notes),
+                "INSERT INTO warehouse_movements (item_name, move_type, qty, move_date, ref_order_no, category, notes, sync_uid) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (nm, "وارد", qty, dt, "", cat, notes, suid_in),
             )
         self.db.conn.commit()
         self.in_qty.setValue(0)
@@ -6070,6 +7327,7 @@ class WarehouseDialog(QDialog):
         self.in_notes.clear()
         self.in_default_veneer.setCurrentText("")
         self.in_default_edge.setCurrentText("")
+        self.in_edge_veneer_ro.setText("غير مربوط")
         self._set_mat_image_preview("")
         self._reload()
         self.tabs.setCurrentIndex(0)
@@ -6975,7 +8233,8 @@ def build_delta_payload(db: LegacyDoorsDB) -> dict:
             perms = json.loads(pjson or "{}")
             if not isinstance(perms, dict):
                 perms = default_perms_for_role(str(role))
-        except Exception:
+        except Exception as e:
+            print(f"[sync] invalid permissions_json for user {uname}: {e}")
             perms = default_perms_for_role(str(role))
         users_out.append({
             "id": _to_int(uid),
@@ -6994,13 +8253,42 @@ def build_delta_payload(db: LegacyDoorsDB) -> dict:
             "permissionsUpdatedAt": str(u_upd or ""),
         })
 
+    cnc_models_out = [
+        {
+            "name": str(r[0] or ""),
+            "sizeBracket": str(r[1] or "large"),
+            "defaultVeneer": str(r[2] or ""),
+            "imageData": image_path_to_data_url(str(r[3] or "")),
+            "notes": str(r[4] or ""),
+            "updatedAt": str(r[5] or ""),
+        }
+        for r in db.cur.execute(
+            "SELECT name, COALESCE(size_bracket,'large'), COALESCE(default_veneer,''), "
+            "COALESCE(image_path,''), COALESCE(notes,''), COALESCE(updated_at,'') FROM cnc_models ORDER BY name"
+        ).fetchall()
+    ]
+
+    trim_bom_out = [
+        {
+            "id": str(r[5] or "").strip() or f"trim-row-{r[0]}",
+            "trimType": str(r[1] or "jarjooba"),
+            "calcMode": str(r[2] or "set"),
+            "maxLengthCm": _to_float(r[3]),
+            "veneerQty": _to_float(r[4]),
+            "updatedAt": str(r[6] or ""),
+        }
+        for r in db.get_trim_bom_rules()
+    ]
+
     return {
         "orders": orders_out,
         "productionStock": pstock_out,
         "productionStockMovements": ps_movs,
         "warehouseItems": wh_items,
         "warehouseMovements": wh_movs,
+        "cncModels": cnc_models_out,
         "bomRules": bom_out,
+        "trimBomRules": trim_bom_out,
         "users": users_out,
         "lists": {
             "sizes": db.get_opts("measure") or ["90×215", "90×233", "210×90", "220×90"],
@@ -7042,11 +8330,16 @@ def apply_delta_response(db: LegacyDoorsDB, snap: dict) -> int:
         paid_in = _to_float(o.get("depositInput"))
         paid_usd = paid_in if curr_ar == "$" else paid_in / rt
         rem_usd = max(0.0, tot_usd - paid_usd)
-        ex = db.cur.execute("SELECT id, COALESCE(image_path,'') FROM orders WHERE order_no=?", (ono,)).fetchone()
+        ex = db.cur.execute(
+            "SELECT id, COALESCE(image_path,''), COALESCE(updated_at,'') FROM orders WHERE order_no=?",
+            (ono,),
+        ).fetchone()
         existing_img = str(ex[1] or "") if ex else ""
         if (not existing_img or not os.path.exists(existing_img)) and str(o.get("doorImage") or "").startswith("data:image/"):
             existing_img = data_url_to_local_file(str(o.get("doorImage")), IMAGES_DIR, f"order_{ono}")
-        o_upd = str(o.get("updatedAt") or now_iso_utc())
+        o_upd = str(o.get("updatedAt") or "")
+        loc_o_upd = str(ex[2] or "") if ex else ""
+        remote_is_newer = (not ex) or (not loc_o_upd) or (bool(o_upd) and o_upd >= loc_o_upd)
 
         vals = (
             str(o.get("customerName") or ""),
@@ -7083,18 +8376,19 @@ def apply_delta_response(db: LegacyDoorsDB, snap: dict) -> int:
             "1" if o.get("sirajSold") else "0",
             str(o.get("sirajInvoiceNo") or ""),
             str(o.get("sirajSoldDate") or ""),
-            o_upd,
+            o_upd or loc_o_upd or now_iso_utc(),
         )
         if ex:
-            db.cur.execute(
-                "UPDATE orders SET customer=?,phone=?,governorate=?,doors_count=?,measure=?,model=?,color=?,"
-                "jargouba_length=?,jargouba_count=?,kafarat_length=?,kafarat_count=?,jargouba_width=?,lock_type=?,"
-                "maliya=?,maliya_count=?,maliya_price=?,price=?,paid=?,paid_currency=?,exchange_rate=?,"
-                "mfg_date=?,delivery_date=?,receiver=?,other_details=?,remaining=?,order_date=?,"
-                "doors_received=?,jargouba_received=?,kafarat_received=?,jargouba_price=?,kafarat_price=?,"
-                "siraj_sold=?,siraj_invoice_no=?,siraj_sold_date=?,updated_at=?,image_path=? WHERE order_no=?",
-                vals + (existing_img, ono),
-            )
+            if remote_is_newer:
+                db.cur.execute(
+                    "UPDATE orders SET customer=?,phone=?,governorate=?,doors_count=?,measure=?,model=?,color=?,"
+                    "jargouba_length=?,jargouba_count=?,kafarat_length=?,kafarat_count=?,jargouba_width=?,lock_type=?,"
+                    "maliya=?,maliya_count=?,maliya_price=?,price=?,paid=?,paid_currency=?,exchange_rate=?,"
+                    "mfg_date=?,delivery_date=?,receiver=?,other_details=?,remaining=?,order_date=?,"
+                    "doors_received=?,jargouba_received=?,kafarat_received=?,jargouba_price=?,kafarat_price=?,"
+                    "siraj_sold=?,siraj_invoice_no=?,siraj_sold_date=?,updated_at=?,image_path=? WHERE order_no=?",
+                    vals + (existing_img, ono),
+                )
         else:
             db.cur.execute(
                 "INSERT INTO orders (order_no,customer,phone,governorate,doors_count,measure,model,color,"
@@ -7106,60 +8400,149 @@ def apply_delta_response(db: LegacyDoorsDB, snap: dict) -> int:
                 (ono,) + vals[:25] + (existing_img,) + vals[25:],
             )
 
-        db.cur.execute("DELETE FROM production_logs WHERE order_no=?", (ono,))
+        # Merge sub-logs by sync_uid (never wipe local unsynced rows)
+        ex_pl_uids = {
+            str(r[0]) for r in db.cur.execute(
+                "SELECT COALESCE(sync_uid,'') FROM production_logs WHERE order_no=? AND COALESCE(sync_uid,'')!=''", (ono,)
+            ).fetchall()
+        }
+        ex_pl_sigs = {
+            (str(r[0] or ""), _to_int(r[1]), _to_int(r[2]), _to_int(r[3]), str(r[4] or ""))
+            for r in db.cur.execute(
+                "SELECT prod_date, doors_qty, jargouba_qty, kafarat_qty, notes FROM production_logs WHERE order_no=?", (ono,)
+            ).fetchall()
+        }
         for pl in p_logs:
-            db.cur.execute(
-                "INSERT INTO production_logs (order_no, prod_date, doors_qty, jargouba_qty, kafarat_qty, notes, sync_uid) VALUES (?,?,?,?,?,?,?)",
-                (ono, str(pl.get("date") or str(date.today())), _to_int(pl.get("doorsQty")), _to_int(pl.get("jarjoobaQty")), _to_int(pl.get("coversQty")), str(pl.get("notes") or ""), str(pl.get("id") or "")),
-            )
-        db.cur.execute("DELETE FROM delivery_logs WHERE order_no=?", (ono,))
+            puid = str(pl.get("id") or "").strip()
+            pdate = str(pl.get("date") or str(date.today()))
+            pdq, pjq, pkq = _to_int(pl.get("doorsQty")), _to_int(pl.get("jarjoobaQty")), _to_int(pl.get("coversQty"))
+            pnotes = str(pl.get("notes") or "")
+            if puid and puid in ex_pl_uids:
+                db.cur.execute(
+                    "UPDATE production_logs SET prod_date=?, doors_qty=?, jargouba_qty=?, kafarat_qty=?, notes=? "
+                    "WHERE order_no=? AND sync_uid=?",
+                    (pdate, pdq, pjq, pkq, pnotes, ono, puid),
+                )
+            elif (pdate, pdq, pjq, pkq, pnotes) not in ex_pl_sigs:
+                db.cur.execute(
+                    "INSERT INTO production_logs (order_no, prod_date, doors_qty, jargouba_qty, kafarat_qty, notes, sync_uid) VALUES (?,?,?,?,?,?,?)",
+                    (ono, pdate, pdq, pjq, pkq, pnotes, puid),
+                )
+                if puid:
+                    ex_pl_uids.add(puid)
+                ex_pl_sigs.add((pdate, pdq, pjq, pkq, pnotes))
+
+        ex_dl_uids = {
+            str(r[0]) for r in db.cur.execute(
+                "SELECT COALESCE(sync_uid,'') FROM delivery_logs WHERE order_no=? AND COALESCE(sync_uid,'')!=''", (ono,)
+            ).fetchall()
+        }
+        ex_dl_sigs = {
+            (str(r[0] or ""), _to_int(r[1]), _to_int(r[2]), _to_int(r[3]), str(r[4] or ""), str(r[5] or ""))
+            for r in db.cur.execute(
+                "SELECT delivery_date, doors_qty, jargouba_qty, kafarat_qty, receiver_name, notes FROM delivery_logs WHERE order_no=?", (ono,)
+            ).fetchall()
+        }
         for dl in d_logs:
-            db.cur.execute(
-                "INSERT INTO delivery_logs (order_no, delivery_date, doors_qty, jargouba_qty, kafarat_qty, receiver_name, notes, sync_uid) VALUES (?,?,?,?,?,?,?,?)",
-                (ono, str(dl.get("date") or str(date.today())), _to_int(dl.get("doorsQty")), _to_int(dl.get("jarjoobaQty")), _to_int(dl.get("coversQty")), str(dl.get("receiverName") or ""), str(dl.get("notes") or ""), str(dl.get("id") or "")),
-            )
-        db.cur.execute("DELETE FROM payment_logs WHERE order_no=?", (ono,))
+            duid = str(dl.get("id") or "").strip()
+            ddate = str(dl.get("date") or str(date.today()))
+            ddq, djq, dkq = _to_int(dl.get("doorsQty")), _to_int(dl.get("jarjoobaQty")), _to_int(dl.get("coversQty"))
+            drecv = str(dl.get("receiverName") or "")
+            dnotes = str(dl.get("notes") or "")
+            if duid and duid in ex_dl_uids:
+                db.cur.execute(
+                    "UPDATE delivery_logs SET delivery_date=?, doors_qty=?, jargouba_qty=?, kafarat_qty=?, receiver_name=?, notes=? "
+                    "WHERE order_no=? AND sync_uid=?",
+                    (ddate, ddq, djq, dkq, drecv, dnotes, ono, duid),
+                )
+            elif (ddate, ddq, djq, dkq, drecv, dnotes) not in ex_dl_sigs:
+                db.cur.execute(
+                    "INSERT INTO delivery_logs (order_no, delivery_date, doors_qty, jargouba_qty, kafarat_qty, receiver_name, notes, sync_uid) VALUES (?,?,?,?,?,?,?,?)",
+                    (ono, ddate, ddq, djq, dkq, drecv, dnotes, duid),
+                )
+                if duid:
+                    ex_dl_uids.add(duid)
+                ex_dl_sigs.add((ddate, ddq, djq, dkq, drecv, dnotes))
+
+        ex_py_uids = {
+            str(r[0]) for r in db.cur.execute(
+                "SELECT COALESCE(sync_uid,'') FROM payment_logs WHERE order_no=? AND COALESCE(sync_uid,'')!=''", (ono,)
+            ).fetchall()
+        }
+        ex_py_sigs = {
+            (str(r[0] or ""), _to_float(r[1]), str(r[2] or ""), str(r[3] or ""))
+            for r in db.cur.execute(
+                "SELECT pay_date, amount, currency, notes FROM payment_logs WHERE order_no=?", (ono,)
+            ).fetchall()
+        }
         for py in pay_logs:
+            yuid = str(py.get("id") or "").strip()
+            ydate = str(py.get("date") or str(date.today()))
+            yamt = _to_float(py.get("amount"))
             p_curr = "$" if py.get("currency") == "USD" else "د.ع"
-            db.cur.execute(
-                "INSERT INTO payment_logs (order_no, pay_date, amount, currency, exchange_rate, amount_usd, notes, sync_uid) VALUES (?,?,?,?,?,?,?,?)",
-                (ono, str(py.get("date") or str(date.today())), _to_float(py.get("amount")), p_curr, _to_float(py.get("exchangeRate") or rt), _to_float(py.get("amountUsd")), str(py.get("notes") or ""), str(py.get("id") or "")),
-            )
+            yrate = _to_float(py.get("exchangeRate") or rt)
+            yusd = _to_float(py.get("amountUsd"))
+            ynotes = str(py.get("notes") or "")
+            if yuid and yuid in ex_py_uids:
+                db.cur.execute(
+                    "UPDATE payment_logs SET pay_date=?, amount=?, currency=?, exchange_rate=?, amount_usd=?, notes=? "
+                    "WHERE order_no=? AND sync_uid=?",
+                    (ydate, yamt, p_curr, yrate, yusd, ynotes, ono, yuid),
+                )
+            elif (ydate, yamt, p_curr, ynotes) not in ex_py_sigs:
+                db.cur.execute(
+                    "INSERT INTO payment_logs (order_no, pay_date, amount, currency, exchange_rate, amount_usd, notes, sync_uid) VALUES (?,?,?,?,?,?,?,?)",
+                    (ono, ydate, yamt, p_curr, yrate, yusd, ynotes, yuid),
+                )
+                if yuid:
+                    ex_py_uids.add(yuid)
+                ex_py_sigs.add((ydate, yamt, p_curr, ynotes))
         imported_cnt += 1
 
-    # Sync Warehouse Items & Movements when provided by /api/sync/delta
+    # Sync Warehouse Items (safe merge — never delete absent rows; compare updated_at; preserve local image/code)
     if isinstance(snap.get("warehouseItems"), list):
         mat_dir = IMAGES_DIR / "materials"
-        seen_wh: set[str] = set()
         for w in snap.get("warehouseItems") or []:
             wnm = str(w.get("name") or "").strip()
             if not wnm:
                 continue
-            seen_wh.add(wnm)
-            ex_w = db.cur.execute("SELECT id, COALESCE(image_path,'') FROM warehouse_items WHERE name=?", (wnm,)).fetchone()
+            ex_w = db.cur.execute(
+                "SELECT id, COALESCE(image_path,''), COALESCE(item_code,''), COALESCE(updated_at,'') "
+                "FROM warehouse_items WHERE name=?",
+                (wnm,),
+            ).fetchone()
             w_img = str(ex_w[1] or "") if ex_w else ""
             if (not w_img or not os.path.exists(w_img)) and str(w.get("imageData") or "").startswith("data:image/"):
                 w_img = data_url_to_local_file(str(w.get("imageData")), mat_dir, f"mat_{wnm}")
-            w_upd = str(w.get("updatedAt") or now_iso_utc())
+            w_upd = str(w.get("updatedAt") or "")
+            loc_w_upd = str(ex_w[3] or "") if ex_w else ""
+            w_code_rem = str(w.get("itemCode") or "").strip()
+            w_code_final = w_code_rem if w_code_rem else (str(ex_w[2] or "") if ex_w else "")
             if ex_w:
-                db.cur.execute(
-                    "UPDATE warehouse_items SET unit=?, incoming_qty=?, consumed_qty=?, min_alert=?, category=?, item_kind=?, "
-                    "default_veneer=?, default_edge_band=?, item_code=?, image_path=?, updated_at=? WHERE id=?",
-                    (
-                        str(w.get("unit") or "قطعة"),
-                        _to_float(w.get("incomingQty")),
-                        _to_float(w.get("consumedQty")),
-                        _to_float(w.get("minAlert")),
-                        str(w.get("category") or "shared"),
-                        str(w.get("itemKind") or "shared"),
-                        str(w.get("defaultVeneer") or ""),
-                        str(w.get("defaultEdgeBand") or ""),
-                        str(w.get("itemCode") or ""),
-                        w_img,
-                        w_upd,
-                        ex_w[0],
-                    ),
-                )
+                if (not loc_w_upd) or (bool(w_upd) and w_upd >= loc_w_upd):
+                    db.cur.execute(
+                        "UPDATE warehouse_items SET unit=?, incoming_qty=?, consumed_qty=?, min_alert=?, category=?, item_kind=?, "
+                        "default_veneer=?, default_edge_band=?, item_code=?, image_path=?, updated_at=? WHERE id=?",
+                        (
+                            str(w.get("unit") or "قطعة"),
+                            _to_float(w.get("incomingQty")),
+                            _to_float(w.get("consumedQty")),
+                            _to_float(w.get("minAlert")),
+                            str(w.get("category") or "shared"),
+                            str(w.get("itemKind") or "shared"),
+                            str(w.get("defaultVeneer") or ""),
+                            str(w.get("defaultEdgeBand") or ""),
+                            w_code_final,
+                            w_img,
+                            w_upd or loc_w_upd or now_iso_utc(),
+                            ex_w[0],
+                        ),
+                    )
+                elif (w_img and not str(ex_w[1] or "")) or (w_code_final and not str(ex_w[2] or "")):
+                    db.cur.execute(
+                        "UPDATE warehouse_items SET image_path=?, item_code=? WHERE id=?",
+                        (w_img or str(ex_w[1] or ""), w_code_final, ex_w[0]),
+                    )
             else:
                 db.cur.execute(
                     "INSERT INTO warehouse_items (name, unit, incoming_qty, consumed_qty, min_alert, category, item_kind, default_veneer, default_edge_band, image_path, item_code, notes, updated_at) "
@@ -7175,81 +8558,139 @@ def apply_delta_response(db: LegacyDoorsDB, snap: dict) -> int:
                         str(w.get("defaultVeneer") or ""),
                         str(w.get("defaultEdgeBand") or ""),
                         w_img,
-                        str(w.get("itemCode") or ""),
+                        w_code_rem,
                         "",
-                        w_upd,
+                        w_upd or now_iso_utc(),
                     ),
                 )
-        for (loc_wnm,) in db.cur.execute("SELECT name FROM warehouse_items").fetchall():
-            if loc_wnm not in seen_wh:
-                db.cur.execute("DELETE FROM warehouse_items WHERE name=?", (loc_wnm,))
 
+    # Sync CNC Models (safe merge — never delete absent rows; compare updated_at; preserve local image)
+    if isinstance(snap.get("cncModels"), list):
+        cm_dir = IMAGES_DIR / "cnc_models"
+        for cm in snap.get("cncModels") or []:
+            cm_nm = str(cm.get("name") or "").strip()
+            if not cm_nm:
+                continue
+            cm_br = "large" if str(cm.get("sizeBracket") or "large") == "large" else "small"
+            cm_ven = str(cm.get("defaultVeneer") or "").strip()
+            cm_notes = str(cm.get("notes") or "")
+            cm_upd = str(cm.get("updatedAt") or "")
+            ex_cm = db.cur.execute(
+                "SELECT id, COALESCE(image_path,''), COALESCE(updated_at,'') FROM cnc_models WHERE name=?",
+                (cm_nm,),
+            ).fetchone()
+            cm_img = str(ex_cm[1] or "") if ex_cm else ""
+            if (not cm_img or not os.path.exists(cm_img)) and str(cm.get("imageData") or "").startswith("data:image/"):
+                cm_img = data_url_to_local_file(str(cm.get("imageData")), cm_dir, f"cnc_{cm_nm}")
+            if ex_cm:
+                loc_cm_upd = str(ex_cm[2] or "")
+                if (not loc_cm_upd) or (bool(cm_upd) and cm_upd >= loc_cm_upd):
+                    db.cur.execute(
+                        "UPDATE cnc_models SET size_bracket=?, default_veneer=?, image_path=?, notes=?, updated_at=? WHERE id=?",
+                        (cm_br, cm_ven, cm_img or str(ex_cm[1] or ""), cm_notes, cm_upd or loc_cm_upd or now_iso_utc(), ex_cm[0]),
+                    )
+                elif cm_img and not str(ex_cm[1] or ""):
+                    db.cur.execute("UPDATE cnc_models SET image_path=? WHERE id=?", (cm_img, ex_cm[0]))
+            else:
+                db.cur.execute(
+                    "INSERT INTO cnc_models (name, size_bracket, default_veneer, image_path, notes, updated_at) VALUES (?,?,?,?,?,?)",
+                    (cm_nm, cm_br, cm_ven, cm_img, cm_notes, cm_upd or now_iso_utc()),
+                )
+
+    # Merge warehouse movements (never wipe existing rows; honor subLogs tombstones)
     if isinstance(snap.get("warehouseMovements"), list):
-        db.cur.execute("DELETE FROM warehouse_movements")
+        sub_tombs_whm = dict((snap.get("tombstones") or {}).get("subLogs") or {})
+        sub_tombs_whm.update((db.get_tombstones().get("subLogs") or {}))
+        ex_whm_uids = {
+            str(r[0]) for r in db.cur.execute(
+                "SELECT COALESCE(sync_uid,'') FROM warehouse_movements WHERE COALESCE(sync_uid,'')!=''"
+            ).fetchall()
+        }
+        ex_whm_sigs = {
+            (str(r[0] or ""), str(r[1] or ""), _to_float(r[2]), str(r[3] or ""), str(r[4] or ""), str(r[5] or ""))
+            for r in db.cur.execute(
+                "SELECT item_name, move_type, qty, move_date, ref_order_no, COALESCE(notes,'') FROM warehouse_movements"
+            ).fetchall()
+        }
         for m in snap.get("warehouseMovements") or []:
+            muid = str(m.get("id") or "").strip()
+            if muid and muid in sub_tombs_whm:
+                continue
+            inm_m = str(m.get("itemName") or "")
+            mtp_m = str(m.get("type") or "وارد")
+            qty_m = _to_float(m.get("qty"))
+            dt_m = str(m.get("date") or str(date.today()))
+            ref_m = str(m.get("orderNumber") or m.get("refOrderNo") or "")
+            cat_m = str(m.get("category") or "shared")
+            note_m = str(m.get("notes") or "")
+            if muid and muid in ex_whm_uids:
+                continue
+            if not muid and (inm_m, mtp_m, qty_m, dt_m, ref_m, note_m) in ex_whm_sigs:
+                continue
             db.cur.execute(
                 "INSERT INTO warehouse_movements (item_name, move_type, qty, move_date, ref_order_no, category, notes, sync_uid) VALUES (?,?,?,?,?,?,?,?)",
-                (
-                    str(m.get("itemName") or ""),
-                    str(m.get("type") or "وارد"),
-                    _to_float(m.get("qty")),
-                    str(m.get("date") or str(date.today())),
-                    str(m.get("orderNumber") or m.get("refOrderNo") or ""),
-                    str(m.get("category") or "shared"),
-                    str(m.get("notes") or ""),
-                    str(m.get("id") or ""),
-                ),
+                (inm_m, mtp_m, qty_m, dt_m, ref_m, cat_m, note_m, muid),
             )
+            if muid:
+                ex_whm_uids.add(muid)
+            ex_whm_sigs.add((inm_m, mtp_m, qty_m, dt_m, ref_m, note_m))
 
+    # Merge users (never delete absent users; compare permissionsUpdatedAt/updatedAt)
     if isinstance(snap.get("users"), list) and len(snap.get("users") or []) > 0:
-        seen_unames: set[str] = set()
         for u in snap.get("users") or []:
             uname = str(u.get("username") or "").strip()
             if not uname:
                 continue
-            seen_unames.add(uname.lower())
             perms_j = json.dumps(u.get("permissions") or {}, ensure_ascii=False)
-            ex_u = db.cur.execute("SELECT id FROM users WHERE LOWER(username)=LOWER(?)", (uname,)).fetchone()
+            ex_u = db.cur.execute(
+                "SELECT id, COALESCE(usage_count,0), COALESCE(updated_at,'') FROM users WHERE LOWER(username)=LOWER(?)",
+                (uname,),
+            ).fetchone()
             ph = str(u.get("passwordHash") or "")
             ps = str(u.get("passwordSalt") or "")
-            u_upd = str(u.get("permissionsUpdatedAt") or u.get("updatedAt") or now_iso_utc())
+            u_upd = str(u.get("permissionsUpdatedAt") or u.get("updatedAt") or "")
             if ex_u:
-                if ph and ps:
-                    db.cur.execute(
-                        "UPDATE users SET username=?, full_name=?, password_hash=?, password_salt=?, role=?, permissions_json=?, "
-                        "max_usage=?, usage_count=?, is_active=?, last_login=?, updated_at=? WHERE id=?",
-                        (
-                            uname,
-                            str(u.get("fullName") or uname),
-                            ph,
-                            ps,
-                            str(u.get("role") or "custom"),
-                            perms_j,
-                            _to_int(u.get("maxUsage")),
-                            _to_int(u.get("usageCount")),
-                            1 if u.get("isActive", True) else 0,
-                            str(u.get("lastLogin") or ""),
-                            u_upd,
-                            ex_u[0],
-                        ),
-                    )
-                else:
-                    db.cur.execute(
-                        "UPDATE users SET username=?, full_name=?, role=?, permissions_json=?, "
-                        "max_usage=?, usage_count=?, is_active=?, last_login=?, updated_at=? WHERE id=?",
-                        (
-                            uname,
-                            str(u.get("fullName") or uname),
-                            str(u.get("role") or "custom"),
-                            perms_j,
-                            _to_int(u.get("maxUsage")),
-                            _to_int(u.get("usageCount")),
-                            1 if u.get("isActive", True) else 0,
-                            str(u.get("lastLogin") or ""),
-                            u_upd,
-                            ex_u[0],
-                        ),
-                    )
+                loc_u_upd = str(ex_u[2] or "")
+                max_cnt = max(_to_int(ex_u[1]), _to_int(u.get("usageCount")))
+                if (not loc_u_upd) or (bool(u_upd) and u_upd >= loc_u_upd):
+                    if ph and ps:
+                        db.cur.execute(
+                            "UPDATE users SET username=?, full_name=?, password_hash=?, password_salt=?, role=?, permissions_json=?, "
+                            "max_usage=?, usage_count=?, is_active=?, last_login=?, updated_at=? WHERE id=?",
+                            (
+                                uname,
+                                str(u.get("fullName") or uname),
+                                ph,
+                                ps,
+                                str(u.get("role") or "custom"),
+                                perms_j,
+                                _to_int(u.get("maxUsage")),
+                                max_cnt,
+                                1 if u.get("isActive", True) else 0,
+                                str(u.get("lastLogin") or ""),
+                                u_upd or loc_u_upd or now_iso_utc(),
+                                ex_u[0],
+                            ),
+                        )
+                    else:
+                        db.cur.execute(
+                            "UPDATE users SET username=?, full_name=?, role=?, permissions_json=?, "
+                            "max_usage=?, usage_count=?, is_active=?, last_login=?, updated_at=? WHERE id=?",
+                            (
+                                uname,
+                                str(u.get("fullName") or uname),
+                                str(u.get("role") or "custom"),
+                                perms_j,
+                                _to_int(u.get("maxUsage")),
+                                max_cnt,
+                                1 if u.get("isActive", True) else 0,
+                                str(u.get("lastLogin") or ""),
+                                u_upd or loc_u_upd or now_iso_utc(),
+                                ex_u[0],
+                            ),
+                        )
+                elif max_cnt > _to_int(ex_u[1]):
+                    db.cur.execute("UPDATE users SET usage_count=? WHERE id=?", (max_cnt, ex_u[0]))
             elif ph and ps:
                 db.cur.execute(
                     "INSERT INTO users (username, full_name, password_hash, password_salt, role, permissions_json, max_usage, usage_count, is_active, last_login, created_at, updated_at) "
@@ -7266,74 +8707,143 @@ def apply_delta_response(db: LegacyDoorsDB, snap: dict) -> int:
                         1 if u.get("isActive", True) else 0,
                         str(u.get("lastLogin") or ""),
                         str(u.get("createdAt") or str(date.today())),
-                        u_upd,
+                        u_upd or now_iso_utc(),
                     ),
                 )
-        for uid_loc, uname_loc in db.cur.execute("SELECT id, username FROM users").fetchall():
-            if str(uname_loc or "").strip().lower() not in seen_unames:
-                db.cur.execute("DELETE FROM users WHERE id=?", (uid_loc,))
 
-    # Apply tombstones from merged server response
-    tombs = snap.get("tombstones") or {}
-    if isinstance(tombs, dict):
-        for tk, map_dict in tombs.items():
-            if isinstance(map_dict, dict):
-                for key_s, del_ts in map_dict.items():
-                    db.record_tombstone(str(tk), str(key_s), str(del_ts or now_iso_utc()))
-        del_orders = tombs.get("orders") or {}
-        if isinstance(del_orders, dict):
-            for del_ono in del_orders.keys():
-                if str(del_ono) not in seen_order_nos:
-                    db.cur.execute("DELETE FROM production_logs WHERE order_no=?", (str(del_ono),))
-                    db.cur.execute("DELETE FROM delivery_logs WHERE order_no=?", (str(del_ono),))
-                    db.cur.execute("DELETE FROM payment_logs WHERE order_no=?", (str(del_ono),))
-                    db.cur.execute("DELETE FROM orders WHERE order_no=?", (str(del_ono),))
-
+    # Merge BOM rules (never wipe existing rows)
     if isinstance(snap.get("bomRules"), list) and len(snap.get("bomRules") or []) > 0:
-        db.cur.execute("DELETE FROM bom_rules")
         for b in snap.get("bomRules") or []:
             bid = str(b.get("id") or "").strip()
             inm = str(b.get("itemName") or "").strip()
+            dtype_b = str(b.get("doorType") or "cnc")
+            bracket_b = str(b.get("sizeBracket") or "small")
+            unit_b = str(b.get("unit") or "قطعة")
+            qpd_b = _to_float(b.get("qtyPerDoor"))
+            b_upd = str(b.get("updatedAt") or "")
             if not inm:
                 continue
-            db.cur.execute(
-                "INSERT INTO bom_rules (door_type, size_bracket, item_name, unit, qty_per_door, sync_uid, updated_at) VALUES (?,?,?,?,?,?,?)",
-                (
-                    str(b.get("doorType") or "cnc"),
-                    str(b.get("sizeBracket") or "small"),
-                    inm,
-                    str(b.get("unit") or "قطعة"),
-                    _to_float(b.get("qtyPerDoor")),
-                    bid,
-                    str(b.get("updatedAt") or now_iso_utc()),
-                ),
-            )
+            ex_b = None
+            if bid:
+                ex_b = db.cur.execute(
+                    "SELECT id, COALESCE(updated_at,'') FROM bom_rules WHERE sync_uid=?", (bid,)
+                ).fetchone()
+            if not ex_b:
+                ex_b = db.cur.execute(
+                    "SELECT id, COALESCE(updated_at,'') FROM bom_rules WHERE door_type=? AND size_bracket=? AND item_name=?",
+                    (dtype_b, bracket_b, inm),
+                ).fetchone()
+            if ex_b:
+                loc_b_upd = str(ex_b[1] or "")
+                if (not loc_b_upd) or (bool(b_upd) and b_upd >= loc_b_upd):
+                    db.cur.execute(
+                        "UPDATE bom_rules SET door_type=?, size_bracket=?, item_name=?, unit=?, qty_per_door=?, sync_uid=?, updated_at=? WHERE id=?",
+                        (dtype_b, bracket_b, inm, unit_b, qpd_b, bid, b_upd or loc_b_upd or now_iso_utc(), ex_b[0]),
+                    )
+            else:
+                db.cur.execute(
+                    "INSERT INTO bom_rules (door_type, size_bracket, item_name, unit, qty_per_door, sync_uid, updated_at) VALUES (?,?,?,?,?,?,?)",
+                    (dtype_b, bracket_b, inm, unit_b, qpd_b, bid, b_upd or now_iso_utc()),
+                )
 
+    # Merge trim BOM rules (jarjooba & covers set/meter — LWW, never wipe existing rows)
+    if isinstance(snap.get("trimBomRules"), list) and len(snap.get("trimBomRules") or []) > 0:
+        for tr in snap.get("trimBomRules") or []:
+            if not isinstance(tr, dict):
+                continue
+            tid = str(tr.get("id") or "").strip()
+            ttype_t = "covers" if str(tr.get("trimType") or "") == "covers" else "jarjooba"
+            cmode_t = "meter" if str(tr.get("calcMode") or "") == "meter" else "set"
+            mlen_t = 0.0 if cmode_t == "meter" else max(0.0, _to_float(tr.get("maxLengthCm")))
+            vqty_t = _to_float(tr.get("veneerQty"))
+            t_upd = str(tr.get("updatedAt") or "")
+            if vqty_t <= 0:
+                continue
+            ex_t = None
+            if tid:
+                ex_t = db.cur.execute(
+                    "SELECT id, COALESCE(updated_at,'') FROM trim_bom_rules WHERE sync_uid=?", (tid,)
+                ).fetchone()
+            if not ex_t and cmode_t == "meter":
+                ex_t = db.cur.execute(
+                    "SELECT id, COALESCE(updated_at,'') FROM trim_bom_rules WHERE trim_type=? AND calc_mode='meter' ORDER BY id ASC LIMIT 1",
+                    (ttype_t,),
+                ).fetchone()
+            if not ex_t and cmode_t == "set":
+                ex_t = db.cur.execute(
+                    "SELECT id, COALESCE(updated_at,'') FROM trim_bom_rules WHERE trim_type=? AND calc_mode='set' AND ABS(COALESCE(max_length_cm,0)-?)<0.001 LIMIT 1",
+                    (ttype_t, mlen_t),
+                ).fetchone()
+            if ex_t:
+                loc_t_upd = str(ex_t[1] or "")
+                if (not loc_t_upd) or (bool(t_upd) and t_upd >= loc_t_upd):
+                    db.cur.execute(
+                        "UPDATE trim_bom_rules SET trim_type=?, calc_mode=?, max_length_cm=?, veneer_qty=?, sync_uid=?, updated_at=? WHERE id=?",
+                        (ttype_t, cmode_t, mlen_t, vqty_t, tid, t_upd or loc_t_upd or now_iso_utc(), ex_t[0]),
+                    )
+            else:
+                db.cur.execute(
+                    "INSERT INTO trim_bom_rules (trim_type, calc_mode, max_length_cm, veneer_qty, sync_uid, updated_at) VALUES (?,?,?,?,?,?)",
+                    (ttype_t, cmode_t, mlen_t, vqty_t, tid, t_upd or now_iso_utc()),
+                )
+
+    # Merge production stock (never wipe existing rows)
     if isinstance(snap.get("productionStock"), list):
-        db.cur.execute("DELETE FROM production_stock")
         for ps in snap.get("productionStock") or []:
             pid = str(ps.get("id") or "").strip()
             qty_ps = _to_int(ps.get("qty"))
             if qty_ps <= 0:
                 continue
-            db.cur.execute(
-                "INSERT INTO production_stock (item_type, measure, color, model, qty, source_order_no, created_date, sync_uid, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                (
-                    str(ps.get("itemType") or "باب"),
-                    str(ps.get("measure") or ""),
-                    str(ps.get("color") or ""),
-                    str(ps.get("model") or ""),
-                    qty_ps,
-                    str(ps.get("sourceOrderNo") or ""),
-                    str(ps.get("createdDate") or str(date.today())),
-                    pid,
-                    str(ps.get("updatedAt") or now_iso_utc()),
-                ),
-            )
+            ps_upd = str(ps.get("updatedAt") or "")
+            ex_ps = None
+            if pid:
+                ex_ps = db.cur.execute(
+                    "SELECT id, COALESCE(updated_at,'') FROM production_stock WHERE sync_uid=?", (pid,)
+                ).fetchone()
+            if ex_ps:
+                loc_ps_upd = str(ex_ps[1] or "")
+                if (not loc_ps_upd) or (bool(ps_upd) and ps_upd >= loc_ps_upd):
+                    db.cur.execute(
+                        "UPDATE production_stock SET item_type=?, measure=?, color=?, model=?, qty=?, source_order_no=?, created_date=?, updated_at=? WHERE id=?",
+                        (
+                            str(ps.get("itemType") or "باب"),
+                            str(ps.get("measure") or ""),
+                            str(ps.get("color") or ""),
+                            str(ps.get("model") or ""),
+                            qty_ps,
+                            str(ps.get("sourceOrderNo") or ""),
+                            str(ps.get("createdDate") or str(date.today())),
+                            ps_upd or loc_ps_upd or now_iso_utc(),
+                            ex_ps[0],
+                        ),
+                    )
+            else:
+                db.cur.execute(
+                    "INSERT INTO production_stock (item_type, measure, color, model, qty, source_order_no, created_date, sync_uid, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (
+                        str(ps.get("itemType") or "باب"),
+                        str(ps.get("measure") or ""),
+                        str(ps.get("color") or ""),
+                        str(ps.get("model") or ""),
+                        qty_ps,
+                        str(ps.get("sourceOrderNo") or ""),
+                        str(ps.get("createdDate") or str(date.today())),
+                        pid,
+                        ps_upd or now_iso_utc(),
+                    ),
+                )
 
+    # Merge production stock movements (never wipe existing rows)
     if isinstance(snap.get("productionStockMovements"), list):
-        db.cur.execute("DELETE FROM production_stock_movements")
+        ex_pm_uids = {
+            str(r[0]) for r in db.cur.execute(
+                "SELECT COALESCE(sync_uid,'') FROM production_stock_movements WHERE COALESCE(sync_uid,'')!=''"
+            ).fetchall()
+        }
         for pm in snap.get("productionStockMovements") or []:
+            pm_uid = str(pm.get("id") or "").strip()
+            if pm_uid and pm_uid in ex_pm_uids:
+                continue
             sid_raw = str(pm.get("stockId") or "").replace("ps-", "")
             sid_num = _to_int(sid_raw) if sid_raw.isdigit() else 0
             db.cur.execute(
@@ -7345,28 +8855,112 @@ def apply_delta_response(db: LegacyDoorsDB, snap: dict) -> int:
                     str(pm.get("moveDate") or pm.get("date") or str(date.today())),
                     str(pm.get("refOrderNo") or ""),
                     str(pm.get("notes") or ""),
-                    str(pm.get("id") or ""),
+                    pm_uid,
                 ),
             )
+            if pm_uid:
+                ex_pm_uids.add(pm_uid)
 
+    # Merge dropdown lists safely by listsUpdatedAt
     if isinstance(snap.get("lists"), dict):
-        lst = snap["lists"]
-        cat_map = [
-            ("measure", lst.get("sizes")),
-            ("model", lst.get("models")),
-            ("color", lst.get("colors")),
-            ("lock_type", lst.get("lockTypes")),
-            ("governorate", lst.get("governorates")),
-        ]
-        for cat_k, arr in cat_map:
-            if isinstance(arr, list) and arr:
-                db.cur.execute("DELETE FROM dropdown_options WHERE cat=?", (cat_k,))
-                for val_item in arr:
-                    vs = str(val_item or "").strip()
-                    if vs:
-                        db.cur.execute("INSERT INTO dropdown_options (cat, val) VALUES (?,?)", (cat_k, vs))
-        if snap.get("listsUpdatedAt"):
-            db.set_setting("lists_updated_at", str(snap.get("listsUpdatedAt")))
+        rem_lists_ts = str(snap.get("listsUpdatedAt") or "")
+        loc_lists_ts = db.get_setting("lists_updated_at", "")
+        if (not loc_lists_ts) or (bool(rem_lists_ts) and rem_lists_ts >= loc_lists_ts):
+            lst = snap["lists"]
+            cat_map = [
+                ("measure", lst.get("sizes")),
+                ("model", lst.get("models")),
+                ("color", lst.get("colors")),
+                ("lock_type", lst.get("lockTypes")),
+                ("governorate", lst.get("governorates")),
+            ]
+            for cat_k, arr in cat_map:
+                if isinstance(arr, list) and arr:
+                    existing_vals = {str(r[0] or "").strip() for r in db.cur.execute("SELECT val FROM dropdown_options WHERE cat=?", (cat_k,)).fetchall()}
+                    for val_item in arr:
+                        vs = str(val_item or "").strip()
+                        if vs and vs not in existing_vals:
+                            db.cur.execute("INSERT INTO dropdown_options (cat, val) VALUES (?,?)", (cat_k, vs))
+                            existing_vals.add(vs)
+            if rem_lists_ts:
+                db.set_setting("lists_updated_at", rem_lists_ts)
+
+    # Apply tombstones strictly after merging, ONLY when del_ts > local updated_at
+    tombs = snap.get("tombstones") or {}
+    if isinstance(tombs, dict):
+        for tk, map_dict in tombs.items():
+            if isinstance(map_dict, dict):
+                for key_s, del_ts in map_dict.items():
+                    db.record_tombstone(str(tk), str(key_s), str(del_ts or now_iso_utc()))
+        merged_t = db.get_tombstones()
+
+        for del_ono, del_ts in (merged_t.get("orders") or {}).items():
+            row_o = db.cur.execute("SELECT COALESCE(updated_at,'') FROM orders WHERE order_no=?", (str(del_ono),)).fetchone()
+            if row_o:
+                if str(del_ts or "") > str(row_o[0] or ""):
+                    db.cur.execute("DELETE FROM production_logs WHERE order_no=?", (str(del_ono),))
+                    db.cur.execute("DELETE FROM delivery_logs WHERE order_no=?", (str(del_ono),))
+                    db.cur.execute("DELETE FROM payment_logs WHERE order_no=?", (str(del_ono),))
+                    db.cur.execute("DELETE FROM orders WHERE order_no=?", (str(del_ono),))
+                else:
+                    db.clear_tombstone("orders", str(del_ono))
+
+        for del_wnm, del_ts in (merged_t.get("warehouseItems") or {}).items():
+            row_w = db.cur.execute("SELECT id, COALESCE(updated_at,'') FROM warehouse_items WHERE name=?", (str(del_wnm),)).fetchone()
+            if row_w:
+                if str(del_ts or "") > str(row_w[1] or ""):
+                    db.cur.execute("DELETE FROM warehouse_items WHERE id=?", (row_w[0],))
+                else:
+                    db.clear_tombstone("warehouseItems", str(del_wnm))
+
+        for del_cn, del_ts in (merged_t.get("cncModels") or {}).items():
+            row_c = db.cur.execute("SELECT id, COALESCE(updated_at,'') FROM cnc_models WHERE name=?", (str(del_cn),)).fetchone()
+            if row_c:
+                if str(del_ts or "") > str(row_c[1] or ""):
+                    db.cur.execute("DELETE FROM cnc_models WHERE id=?", (row_c[0],))
+                else:
+                    db.clear_tombstone("cncModels", str(del_cn))
+
+        for del_uname, del_ts in (merged_t.get("users") or {}).items():
+            row_u = db.cur.execute("SELECT id, COALESCE(updated_at,'') FROM users WHERE LOWER(username)=LOWER(?)", (str(del_uname),)).fetchone()
+            if row_u and str(del_ts or "") > str(row_u[1] or ""):
+                db.cur.execute("DELETE FROM users WHERE id=?", (row_u[0],))
+
+        for del_bid, del_ts in (merged_t.get("bomRules") or {}).items():
+            row_b = db.cur.execute(
+                "SELECT id, COALESCE(updated_at,'') FROM bom_rules WHERE sync_uid=? OR ('bom-' || id)=?",
+                (str(del_bid), str(del_bid)),
+            ).fetchone()
+            if row_b and str(del_ts or "") > str(row_b[1] or ""):
+                db.cur.execute("DELETE FROM bom_rules WHERE id=?", (row_b[0],))
+
+        for del_ps, del_ts in (merged_t.get("productionStock") or {}).items():
+            row_p = db.cur.execute(
+                "SELECT id, COALESCE(updated_at,'') FROM production_stock WHERE sync_uid=? OR ('ps-' || id)=?",
+                (str(del_ps), str(del_ps)),
+            ).fetchone()
+            if row_p and str(del_ts or "") > str(row_p[1] or ""):
+                db.cur.execute("DELETE FROM production_stock WHERE id=?", (row_p[0],))
+
+        for del_tid, del_ts in (merged_t.get("trimBomRules") or {}).items():
+            row_t = db.cur.execute(
+                "SELECT id, COALESCE(updated_at,'') FROM trim_bom_rules WHERE sync_uid=? OR ('trim-row-' || id)=?",
+                (str(del_tid), str(del_tid)),
+            ).fetchone()
+            if row_t:
+                if str(del_ts or "") > str(row_t[1] or ""):
+                    db.cur.execute("DELETE FROM trim_bom_rules WHERE id=?", (row_t[0],))
+                else:
+                    db.clear_tombstone("trimBomRules", str(del_tid))
+
+        for del_sub in (merged_t.get("subLogs") or {}).keys():
+            db.cur.execute("DELETE FROM production_logs WHERE sync_uid=?", (str(del_sub),))
+            db.cur.execute("DELETE FROM delivery_logs WHERE sync_uid=?", (str(del_sub),))
+            db.cur.execute("DELETE FROM payment_logs WHERE sync_uid=?", (str(del_sub),))
+            db.cur.execute(
+                "DELETE FROM warehouse_movements WHERE sync_uid=? OR (COALESCE(sync_uid,'')='' AND ('whm-' || id)=?)",
+                (str(del_sub), str(del_sub)),
+            )
 
     db.conn.commit()
     return imported_cnt
@@ -7399,7 +8993,8 @@ def _payload_hash(snap: dict) -> str:
         }
         raw = json.dumps(cleaned, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-    except Exception:
+    except Exception as e:
+        print(f"[sync] _payload_hash failed: {e}")
         return ""
 
 
@@ -7424,7 +9019,8 @@ def _supabase_get_snapshot(base: str, token: str) -> dict:
     if isinstance(pay, str):
         try:
             pay = json.loads(pay)
-        except Exception:
+        except Exception as e:
+            print(f"[sync] invalid JSON payload from Supabase: {e}")
             return {}
     return pay if isinstance(pay, dict) else {}
 
@@ -7455,8 +9051,8 @@ def _supabase_put_snapshot(base: str, token: str, snap: dict) -> str:
         arr = json.loads(raw)
         if isinstance(arr, list) and arr:
             return str((arr[0] or {}).get("updated_at") or now_ts)
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[sync] Supabase upsert fallback to PATCH: {e}")
     url2 = f"{base}/rest/v1/app_store?id=eq.main"
     req2 = urllib.request.Request(url2, data=body, headers=_supabase_headers(token, minimal=True), method="PATCH")
     with urllib.request.urlopen(req2, timeout=22) as resp:
@@ -7549,22 +9145,27 @@ def _merge_snapshots(local: dict, remote: dict) -> dict:
         if not (k in order_tombs and order_tombs[k] > _ts(o))
     ]
 
-    # 3. Merge warehouse movements (dedup union by id)
+    # 3. Merge warehouse movements (dedup union by id; honor subLogs tombstones)
+    sub_tombs_m = merged_tombs.get("subLogs") or {}
     local_mov_ids = {str(m.get("id")) for m in (local.get("warehouseMovements") or []) if isinstance(m, dict) and m.get("id")}
     mov_map: dict[str, dict] = {}
     for m in (remote.get("warehouseMovements") or []):
         if isinstance(m, dict) and m.get("id"):
-            mov_map[str(m["id"])] = m
+            mid_s = str(m["id"])
+            if mid_s not in sub_tombs_m:
+                mov_map[mid_s] = m
     for m in (local.get("warehouseMovements") or []):
         if isinstance(m, dict) and m.get("id"):
-            mov_map.setdefault(str(m["id"]), m)
+            mid_s = str(m["id"])
+            if mid_s not in sub_tombs_m:
+                mov_map.setdefault(mid_s, m)
     out["warehouseMovements"] = sorted(
         mov_map.values(),
         key=lambda x: str(x.get("date") or ""),
         reverse=True,
-    )[:500]
+    )
 
-    # 4. Merge warehouse items (LWW + additive delta from remote movements missing in local)
+    # 4. Merge warehouse items (LWW + preserve image/code + additive delta from remote movements missing in local)
     wh_tombs = merged_tombs.get("warehouseItems") or {}
     wh_map: dict[str, dict] = {}
     for w in (remote.get("warehouseItems") or []):
@@ -7574,14 +9175,23 @@ def _merge_snapshots(local: dict, remote: dict) -> dict:
         if not isinstance(w, dict) or not w.get("name"):
             continue
         wk = str(w["name"]).strip().lower()
-        if wk not in wh_map or _ts(w) >= _ts(wh_map[wk]):
+        if wk not in wh_map:
             wh_map[wk] = dict(w)
+        else:
+            rw = wh_map[wk]
+            newer_w, older_w = (w, rw) if _ts(w) >= _ts(rw) else (rw, w)
+            merged_w = dict(newer_w)
+            if not str(merged_w.get("imageData") or "").strip() and str(older_w.get("imageData") or "").strip():
+                merged_w["imageData"] = older_w["imageData"]
+            if not str(merged_w.get("itemCode") or "").strip() and str(older_w.get("itemCode") or "").strip():
+                merged_w["itemCode"] = older_w["itemCode"]
+            wh_map[wk] = merged_w
     # Add delta of remote movements that were not present in local snapshot
     for m in (remote.get("warehouseMovements") or []):
         if not isinstance(m, dict):
             continue
         mid = str(m.get("id") or "")
-        if not mid or mid in local_mov_ids:
+        if not mid or mid in local_mov_ids or mid in sub_tombs_m:
             continue
         iname = str(m.get("itemName") or "").strip().lower()
         if not iname or iname not in wh_map:
@@ -7593,13 +9203,51 @@ def _merge_snapshots(local: dict, remote: dict) -> dict:
         qty = _to_float(m.get("qty"))
         if mtype == "وارد":
             w_item["incomingQty"] = round(_to_float(w_item.get("incomingQty")) + qty, 3)
-        elif mtype == "صرف":
+        elif mtype in ("صرف", "مستهلك"):
             w_item["consumedQty"] = round(_to_float(w_item.get("consumedQty")) + qty, 3)
 
-    out["warehouseItems"] = [
-        w for k, w in wh_map.items()
-        if not (str(w.get("name") or "").strip() in wh_tombs and wh_tombs[str(w.get("name") or "").strip()] > _ts(w))
-    ]
+    out_wh_items: list[dict] = []
+    for _k, w in wh_map.items():
+        wnm_s = str(w.get("name") or "").strip()
+        del_ts = wh_tombs.get(wnm_s, "")
+        w_ts = _ts(w)
+        if del_ts and del_ts > w_ts:
+            continue
+        if del_ts and w_ts >= del_ts:
+            wh_tombs.pop(wnm_s, None)
+        out_wh_items.append(w)
+    out["warehouseItems"] = out_wh_items
+
+    # 4b. Merge CNC models (LWW + preserve imageData + tombstones; never drop absent rows)
+    cm_tombs = merged_tombs.get("cncModels") or {}
+    cm_map: dict[str, dict] = {}
+    for cm in (remote.get("cncModels") or []):
+        if isinstance(cm, dict) and cm.get("name"):
+            cm_map[str(cm["name"]).strip().lower()] = dict(cm)
+    for cm in (local.get("cncModels") or []):
+        if not isinstance(cm, dict) or not cm.get("name"):
+            continue
+        ck = str(cm["name"]).strip().lower()
+        if ck not in cm_map:
+            cm_map[ck] = dict(cm)
+        else:
+            rc = cm_map[ck]
+            newer_c, older_c = (cm, rc) if _ts(cm) >= _ts(rc) else (rc, cm)
+            merged_c = dict(newer_c)
+            if not str(merged_c.get("imageData") or "").strip() and str(older_c.get("imageData") or "").strip():
+                merged_c["imageData"] = older_c["imageData"]
+            cm_map[ck] = merged_c
+    out_cm_items: list[dict] = []
+    for _ck, cm in cm_map.items():
+        cnm_s = str(cm.get("name") or "").strip()
+        del_ts = cm_tombs.get(cnm_s, "")
+        c_ts = _ts(cm)
+        if del_ts and del_ts > c_ts:
+            continue
+        if del_ts and c_ts >= del_ts:
+            cm_tombs.pop(cnm_s, None)
+        out_cm_items.append(cm)
+    out["cncModels"] = out_cm_items
 
     # 5. Merge production stock & movements
     ps_tombs = merged_tombs.get("productionStock") or {}
@@ -7621,7 +9269,7 @@ def _merge_snapshots(local: dict, remote: dict) -> dict:
         for pm in src_pm:
             if isinstance(pm, dict) and pm.get("id"):
                 pm_map.setdefault(str(pm["id"]), pm)
-    out["productionStockMovements"] = list(pm_map.values())[:500]
+    out["productionStockMovements"] = list(pm_map.values())
 
     # 6. Merge BOM rules
     bom_tombs = merged_tombs.get("bomRules") or {}
@@ -7637,6 +9285,27 @@ def _merge_snapshots(local: dict, remote: dict) -> dict:
         b for bid, b in bom_map.items()
         if not (bid in bom_tombs and bom_tombs[bid] > _ts(b))
     ]
+
+    # 6b. Merge Trim BOM rules (jarjooba & covers)
+    trim_tombs = merged_tombs.get("trimBomRules") or {}
+    trim_map: dict[str, dict] = {}
+    for src_t in (remote.get("trimBomRules") or [], local.get("trimBomRules") or []):
+        for t in src_t:
+            if not isinstance(t, dict) or not t.get("id"):
+                continue
+            tid = str(t["id"])
+            if tid not in trim_map or _ts(t) >= _ts(trim_map[tid]):
+                trim_map[tid] = dict(t)
+    out_trim: list[dict] = []
+    for tid, t in trim_map.items():
+        del_ts = trim_tombs.get(tid, "")
+        t_ts = _ts(t)
+        if del_ts and del_ts > t_ts:
+            continue
+        if del_ts and t_ts >= del_ts:
+            trim_tombs.pop(tid, None)
+        out_trim.append(t)
+    out["trimBomRules"] = out_trim
 
     # 7. Merge dropdown lists by listsUpdatedAt
     loc_lists_ts = str(local.get("listsUpdatedAt") or "")
@@ -8133,6 +9802,8 @@ class OrderEditorDialog(QDialog):
         self._make_line("maliya_price", calc_bind=True)
         self.lbl_mal_sub = QLabel("$0.00")
 
+        self.lbl_jar_row_title = QLabel("الجراجيب")
+        self.lbl_kaf_row_title = QLabel("الكفرات")
         for r_idx, (title, k_cnt, k_prc, lbl_sub, extra_chk) in enumerate([
             ("الأبواب", "doors_count", "price", self.lbl_doors_sub, None),
             ("الجراجيب", "jargouba_count", "jargouba_price", self.lbl_jar_sub, self.chk_jar_with_doors),
@@ -8144,8 +9815,9 @@ class OrderEditorDialog(QDialog):
                 cell_l = QHBoxLayout(cell_w)
                 cell_l.setContentsMargins(0, 0, 0, 0)
                 cell_l.setSpacing(6)
-                row_lbl = QLabel(title)
-                row_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #0F172A;")
+                row_lbl = self.lbl_jar_row_title if k_cnt == "jargouba_count" else self.lbl_kaf_row_title
+                row_lbl.setText(title)
+                row_lbl.setStyleSheet("font-size: 14px; font-weight: 700; color: #0F172A;")
                 cell_l.addWidget(row_lbl)
                 cell_l.addWidget(extra_chk)
                 cell_l.addStretch(1)
@@ -8246,14 +9918,11 @@ class OrderEditorDialog(QDialog):
         self.out_paid_usd.setObjectName("StatGreen")
         self.out_rem_usd = QLabel("0.00")
         self.out_rem_usd.setObjectName("StatRed")
-        self.out_rem_iqd = QLabel("0")
-        self.out_rem_iqd.setObjectName("StatRed")
 
         for idx, (cap, w) in enumerate([
             ("المبلغ الكلي ($)", self.out_total_usd),
             ("العربون ($)", self.out_paid_usd),
             ("الباقي ($)", self.out_rem_usd),
-            ("الباقي (د.ع)", self.out_rem_iqd),
         ]):
             t = QLabel(cap)
             t.setObjectName("StatLabel")
@@ -8441,9 +10110,14 @@ class OrderEditorDialog(QDialog):
         if cb_mod:
             cur_m = cb_mod.currentText()
             opts = []
-            for v in self.db.get_opts("model") + self.db.get_face_models_for_bracket(bracket):
-                if v and v not in opts:
-                    opts.append(v)
+            for v in self.db.get_cnc_model_names_for_bracket(bracket):
+                vs = str(v or "").strip()
+                if vs and vs not in opts:
+                    opts.append(vs)
+            for v in self.db.get_face_models_for_bracket(bracket):
+                vs = str(v or "").strip()
+                if vs and vs not in opts:
+                    opts.append(vs)
             cb_mod.blockSignals(True)
             cb_mod.clear()
             cb_mod.addItems(opts)
@@ -8453,10 +10127,7 @@ class OrderEditorDialog(QDialog):
         cb_col = self.combos.get("color")
         if cb_col:
             cur_c = cb_col.currentText()
-            opts_c = []
-            for v in self.db.get_veneer_color_options() + self.db.get_opts("color"):
-                if v and v not in opts_c:
-                    opts_c.append(v)
+            opts_c = [v for v in self.db.get_veneer_color_options() if v]
             cb_col.blockSignals(True)
             cb_col.clear()
             cb_col.addItems(opts_c)
@@ -8497,12 +10168,17 @@ class OrderEditorDialog(QDialog):
 
     def _on_model_changed(self) -> None:
         if not self._suppress_wh_hooks:
+            self._sync_warehouse_dropdowns()
             model = self._get("model").strip()
-            if model and not is_cnc_model(model):
-                bracket = door_size_bracket(self._get("measure"))
-                found = self.db.find_ready_face_item(model, bracket)
-                if found and found[1]:
-                    self._set("color", found[1])
+            bracket = door_size_bracket(self._get("measure"))
+            if model:
+                cnc_found = self.db.find_cnc_model(model, bracket)
+                if cnc_found and cnc_found[2]:
+                    self._set("color", cnc_found[2])
+                elif not self.db.is_cnc_order_model(model):
+                    found = self.db.find_ready_face_item(model, bracket)
+                    if found and found[1]:
+                        self._set("color", found[1])
             self._apply_auto_door_image()
         self._refresh_warehouse_preview()
 
@@ -8520,7 +10196,7 @@ class OrderEditorDialog(QDialog):
         dn = _to_int(self._get("doors_count"))
         has_d = self.chk_doors.isChecked()
         bracket = door_size_bracket(measure)
-        cnc = is_cnc_model(model)
+        cnc = self.db.is_cnc_order_model(model)
         br_lbl = "الفئة العالية (90×216 – 90×233)" if bracket == "large" else "الفئة الناصية (90×215 فما دون)"
 
         if has_d:
@@ -8547,24 +10223,69 @@ class OrderEditorDialog(QDialog):
                 "background:#ECFDF5; border:1px solid #A7F3D0; border-radius:6px; padding:6px 10px; font-weight:700; color:#047857; font-size:13px;"
             )
 
-        plan = self.db.compute_order_material_plan(
+        jar_inc, jar_as_set, cov_inc, cov_as_set = self._trim_flags(
+            has_d,
+            _to_int(self._get("jargouba_count")),
+            _to_int(self._get("kafarat_count")),
+        )
+        if hasattr(self, "lbl_jar_row_title"):
+            self.lbl_jar_row_title.setText(
+                "الجراجيب (طقم: 2 قائم + رأس)" if jar_as_set else "الجراجيب (قطعة منفردة)"
+            )
+        if hasattr(self, "lbl_kaf_row_title"):
+            self.lbl_kaf_row_title.setText(
+                "الكفرات (طقم: 4 قوائم + 2 رأس قصيرة)" if cov_as_set else "الكفرات (قطعة منفردة)"
+            )
+
+        existing_ono = self._get("order_no").strip() if self.edit_row else ""
+        check = self.db.check_order_stock_availability(
             model=model,
             measure=measure,
             color=color,
             doors_count=dn,
             has_doors=has_d,
-            jarjooba_included=self.chk_jargouba.isChecked() and (self.chk_jar_with_doors.isChecked() if has_d else _to_int(self._get("jargouba_count")) > 0),
+            jarjooba_included=jar_inc,
             jarjooba_count=_to_int(self._get("jargouba_count")),
             jarjooba_length=self._get("jargouba_length"),
-            covers_included=self.chk_kafarat.isChecked() and (self.chk_kaf_with_doors.isChecked() if has_d else _to_int(self._get("kafarat_count")) > 0),
+            covers_included=cov_inc,
             covers_count=_to_int(self._get("kafarat_count")),
             covers_length=self._get("kafarat_length"),
+            jarjooba_as_set=jar_as_set,
+            covers_as_set=cov_as_set,
+            existing_order_no=existing_ono,
         )
+        plan = check["plan"]
         if plan["lines"]:
-            parts = [f"{ln['item_name']}: {ln['qty']:g} {ln['unit']}" for ln in plan["lines"]]
-            self.lbl_wh_preview.setText("الخصم المتوقع من المخزن عند الحفظ:  " + "  |  ".join(parts))
+            parts = []
+            for ln in plan["lines"]:
+                st = ln.get("status", "ok")
+                if st == "missing":
+                    st_txt = "غير موجود بالمخزن ❌"
+                elif st == "shortage":
+                    st_txt = f"متوفر {ln['available']:g} | نقص {ln['qty'] - ln['available']:g} ❌"
+                elif st == "critical":
+                    st_txt = f"متوفر {ln['available']:g} | متبقي {ln['after']:g} (حرج ⚠️)"
+                else:
+                    st_txt = f"متوفر {ln['available']:g} | متبقي {ln['after']:g} ✅"
+                parts.append(f"• {ln['item_name']} [{ln['detail']}]: مطلوب {ln['qty']:g} {ln['unit']} — {st_txt}")
+            self.lbl_wh_preview.setText("مراجعة خصم المخزن قبل الحفظ:\n" + "\n".join(parts))
+            if check["missing_items"] or check["shortages"]:
+                self.lbl_wh_preview.setStyleSheet(
+                    "background:#FEF2F2; border:1px solid #FECACA; border-radius:6px; padding:7px 10px; color:#991B1B; font-size:12px; font-weight:600;"
+                )
+            elif check["critical"]:
+                self.lbl_wh_preview.setStyleSheet(
+                    "background:#FFFBEB; border:1px solid #FDE68A; border-radius:6px; padding:7px 10px; color:#92400E; font-size:12px; font-weight:600;"
+                )
+            else:
+                self.lbl_wh_preview.setStyleSheet(
+                    "background:#F0FDF4; border:1px solid #BBF7D0; border-radius:6px; padding:7px 10px; color:#166534; font-size:12px; font-weight:600;"
+                )
         else:
             self.lbl_wh_preview.setText("الخصم المتوقع من المخزن عند الحفظ: لا توجد مواد محسوبة بعد (أدخل عدد الأبواب أو طول وعدد الجرجوب/الكفرات).")
+            self.lbl_wh_preview.setStyleSheet(
+                "background:#F8FAFC; border:1px solid #CBD5E1; border-radius:6px; padding:7px 10px; color:#334155; font-size:12px;"
+            )
 
     def _get(self, key: str) -> str:
         w = self.fields.get(key)
@@ -8705,13 +10426,14 @@ class OrderEditorDialog(QDialog):
 
             if curr.strip() == "$":
                 paid_usd = paid_in
-                paid_iqd = paid_in * rate
+                paid_iqd = 0.0
+                rate = 1.0
             else:
                 paid_usd = paid_in / rate
                 paid_iqd = paid_in
 
             rem_usd = max(0.0, tot_usd - paid_usd)
-            rem_iqd = rem_usd * rate
+            rem_iqd = 0.0
 
             self.lbl_doors_sub.setText(f"${d_sub:,.2f}")
             self.lbl_jar_sub.setText(f"${j_sub:,.2f}")
@@ -8721,7 +10443,6 @@ class OrderEditorDialog(QDialog):
             self.out_total_usd.setText(f"{tot_usd:,.2f}")
             self.out_paid_usd.setText(f"{paid_usd:,.2f}")
             self.out_rem_usd.setText(f"{rem_usd:,.2f}")
-            self.out_rem_iqd.setText(f"{int(rem_iqd):,}")
             self.update_status_badge()
             return tot_usd, paid_iqd, paid_usd, rem_usd, rem_iqd, rate
         except Exception:
@@ -8923,8 +10644,88 @@ class OrderEditorDialog(QDialog):
         d["kafarat_received"] = str(self.kafarat_received)
         return d
 
+    def _trim_flags(self, has_d: bool, j_cnt: int, k_cnt: int) -> tuple[bool, bool, bool, bool]:
+        jar_as_set = bool(has_d and self.chk_jargouba.isChecked() and self.chk_jar_with_doors.isChecked())
+        jar_inc = bool(self.chk_jargouba.isChecked() and (jar_as_set or j_cnt > 0))
+        cov_as_set = bool(has_d and self.chk_kafarat.isChecked() and self.chk_kaf_with_doors.isChecked())
+        cov_inc = bool(self.chk_kafarat.isChecked() and (cov_as_set or k_cnt > 0))
+        return jar_inc, jar_as_set, cov_inc, cov_as_set
+
+    def _validate_pre_save_stock(self, v: dict[str, str], existing_order_no: str = "") -> bool:
+        has_d = self.chk_doors.isChecked()
+        dn = _to_int(v["doors_count"])
+        jn = _to_int(v["jargouba_count"])
+        kn = _to_int(v["kafarat_count"])
+        jar_inc, jar_as_set, cov_inc, cov_as_set = self._trim_flags(has_d, jn, kn)
+
+        if jar_inc and not jar_as_set and jn > 0 and parse_length_cm(v["jargouba_length"]) <= 0:
+            QMessageBox.warning(self, "تنبيه", "أدخل طول الجرجوبة (سم) لحساب استهلاك القشرة للقطع المنفردة قبل حفظ الفاتورة.")
+            return False
+        if cov_inc and not cov_as_set and kn > 0 and parse_length_cm(v["kafarat_length"]) <= 0:
+            QMessageBox.warning(self, "تنبيه", "أدخل طول الكفرات (سم) لحساب استهلاك القشرة للقطع المنفردة قبل حفظ الفاتورة.")
+            return False
+
+        check = self.db.check_order_stock_availability(
+            model=v["model"],
+            measure=v["measure"],
+            color=v["color"],
+            doors_count=dn,
+            has_doors=has_d,
+            jarjooba_included=jar_inc,
+            jarjooba_count=jn,
+            jarjooba_length=v["jargouba_length"],
+            covers_included=cov_inc,
+            covers_count=kn,
+            covers_length=v["kafarat_length"],
+            jarjooba_as_set=jar_as_set,
+            covers_as_set=cov_as_set,
+            existing_order_no=existing_order_no,
+        )
+        plan = check["plan"]
+        needs_edge = any(ln.get("item_kind") == "edge_band" for ln in plan["lines"])
+        if needs_edge and not plan.get("edge_band_linked"):
+            QMessageBox.warning(
+                self,
+                "ربط الشريط إجباري",
+                f"القشرة «{v['color'].strip()}» غير مربوطة بشريط حافة في المخزن.\n"
+                "اربط الشريط من بطاقة القشرة في المخزن أولاً قبل حفظ الفاتورة.",
+            )
+            return False
+
+        if check["missing_items"] or check["shortages"]:
+            lines_err: list[str] = ["لا يمكن حفظ الفاتورة بسبب نقص في رصيد المخزن:\n"]
+            for m in check["missing_items"]:
+                lines_err.append(f"• {m['item_name']}: غير موجود في المخزن (مطلوب {m['required']:g} {m['unit']})")
+            for s in check["shortages"]:
+                lines_err.append(
+                    f"• {s['item_name']}: مطلوب {s['required']:g} {s['unit']} | متوفر {s['available']:g} | نقص {s['shortage']:g}"
+                )
+            QMessageBox.warning(self, "إيقاف الحفظ — رصيد غير كافٍ", "\n".join(lines_err))
+            return False
+
+        if check["critical"]:
+            lines_warn = ["⚠️ تحذير: المواد التالية ستصل إلى الحد الحرج بعد حفظ الفاتورة:\n"]
+            for c in check["critical"]:
+                lines_warn.append(
+                    f"• {c['item_name']}: المتبقي بعد الطلب {c['after']:g} {c['unit']} (الحد الحرج {c['min_alert']:g})"
+                )
+            lines_warn.append("\nهل تريد متابعة الحفظ؟")
+            ans = QMessageBox.question(
+                self,
+                "تحذير مخزن حرج",
+                "\n".join(lines_warn),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return False
+        return True
+
     def _sync_order_wh(self, v: dict[str, str]) -> list[tuple[str, float, str, float]]:
         has_d = self.chk_doors.isChecked()
+        jn = _to_int(v["jargouba_count"])
+        kn = _to_int(v["kafarat_count"])
+        jar_inc, jar_as_set, cov_inc, cov_as_set = self._trim_flags(has_d, jn, kn)
         return self.db.sync_order_warehouse_deduction(
             order_no=v["order_no"].strip(),
             model=v["model"],
@@ -8933,12 +10734,14 @@ class OrderEditorDialog(QDialog):
             doors_count=_to_int(v["doors_count"]),
             order_date=v["order_date"],
             has_doors=has_d,
-            jarjooba_included=self.chk_jargouba.isChecked() and (self.chk_jar_with_doors.isChecked() if has_d else _to_int(v["jargouba_count"]) > 0),
-            jarjooba_count=_to_int(v["jargouba_count"]),
+            jarjooba_included=jar_inc,
+            jarjooba_count=jn,
             jarjooba_length=v["jargouba_length"],
-            covers_included=self.chk_kafarat.isChecked() and (self.chk_kaf_with_doors.isChecked() if has_d else _to_int(v["kafarat_count"]) > 0),
-            covers_count=_to_int(v["kafarat_count"]),
+            covers_included=cov_inc,
+            covers_count=kn,
             covers_length=v["kafarat_length"],
+            jarjooba_as_set=jar_as_set,
+            covers_as_set=cov_as_set,
         )
 
     def choose_image(self) -> None:
@@ -8983,8 +10786,30 @@ class OrderEditorDialog(QDialog):
         v["order_date"] = parse_excel_date(v.get("order_date")) or str(date.today())
         v["delivery_date"] = parse_excel_date(v.get("delivery_date"))
         v["mfg_date"] = parse_excel_date(v.get("mfg_date"))
+ 
+        try:
+            validate_all_deliveries(v)
+        except ValueError as e:
+            QMessageBox.warning(self, "تنبيه", str(e))
+            return
         if not v["order_no"].strip() or not v["customer"].strip():
             QMessageBox.warning(self, "تنبيه", "رقم الطلب واسم العميل مطلوبين")
+            return
+        color_val = v["color"].strip()
+        if not color_val:
+            QMessageBox.warning(self, "تنبيه", "القشرة (اللون) إجبارية! اختر قشرة موجودة في المخزن قبل حفظ الفاتورة.")
+            return
+        if not self.db.find_veneer_item_by_color(color_val):
+            QMessageBox.warning(
+                self,
+                "تنبيه",
+                f"القشرة «{color_val}» غير موجودة في المخزن كنوع قشرة (veneer). اختر قشرة من القائمة قبل الحفظ.",
+            )
+            return
+        if not self._validate_pre_save_stock(v, existing_order_no=""):
+            return
+        if v["paid_currency"].strip() != "$" and _to_float(v["paid"]) > 0 and _to_float(v["exchange_rate"]) <= 0:
+            QMessageBox.warning(self, "تنبيه", "أدخل سعر الصرف لتحويل العربون من الدينار إلى الدولار.")
             return
         try:
             tot_usd, paid_iqd, paid_usd, rem_usd, rem_iqd, rate = self.calc_total()
@@ -9015,18 +10840,22 @@ class OrderEditorDialog(QDialog):
             self.db.conn.commit()
             try:
                 self.db.sync_deposit(ono_saved, _to_float(v["paid"]), v["paid_currency"], rate, v["order_date"])
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[order] sync_deposit failed for {ono_saved}: {e}")
             crit = self._sync_order_wh(v)
+            missing_wh = list(getattr(self.db, "last_missing_warehouse_items", []) or [])
             self.saved_order_no = ono_saved
             self.main_win.refresh_warehouse_badge()
             msg = "تم حفظ الطلب وطرح مواده من المخزن بنجاح."
+            if missing_wh:
+                msg += "\n\n⚠️ مواد غير معرفة في المخزن (لم يتم إنشاؤها تلقائياً ولم تُخصم):\n" + "\n".join(f"• {m}" for m in missing_wh)
             if crit:
                 crit_lines = "\n".join(
                     f"• {nm}: المتبقي {rem:g} {u} (الحد الحرج {ma:g})" for nm, rem, u, ma in crit
                 )
                 msg += f"\n\n⚠️ تنبيه مخزن حرج:\n{crit_lines}"
-                QMessageBox.warning(self, "تم الحفظ · تنبيه مخزن حرج", msg)
+            if missing_wh or crit:
+                QMessageBox.warning(self, "تم الحفظ · تنبيه مخزن", msg)
             else:
                 QMessageBox.information(self, "تم", msg)
             self.main_win.refresh(select_order_no=ono_saved)
@@ -9046,6 +10875,22 @@ class OrderEditorDialog(QDialog):
         v = self._collect_vals()
         if not v["order_no"].strip():
             QMessageBox.warning(self, "تنبيه", "اختر طلباً أو أدخل رقم الطلب أولاً")
+            return
+        color_val = v["color"].strip()
+        if not color_val:
+            QMessageBox.warning(self, "تنبيه", "القشرة (اللون) إجبارية! اختر قشرة موجودة في المخزن قبل حفظ الفاتورة.")
+            return
+        if not self.db.find_veneer_item_by_color(color_val):
+            QMessageBox.warning(
+                self,
+                "تنبيه",
+                f"القشرة «{color_val}» غير موجودة في المخزن كنوع قشرة (veneer). اختر قشرة من القائمة قبل الحفظ.",
+            )
+            return
+        if not self._validate_pre_save_stock(v, existing_order_no=v["order_no"].strip()):
+            return
+        if v["paid_currency"].strip() != "$" and _to_float(v["paid"]) > 0 and _to_float(v["exchange_rate"]) <= 0:
+            QMessageBox.warning(self, "تنبيه", "أدخل سعر الصرف لتحويل العربون من الدينار إلى الدولار.")
             return
         v["order_date"] = parse_excel_date(v.get("order_date")) or str(date.today())
         v["delivery_date"] = parse_excel_date(v.get("delivery_date"))
@@ -9078,18 +10923,24 @@ class OrderEditorDialog(QDialog):
         self.db.conn.commit()
         try:
             self.db.sync_deposit(ono_upd, _to_float(v["paid"]), v["paid_currency"], rate, v["order_date"])
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[order] sync_deposit failed for {ono_upd}: {e}")
         crit = self._sync_order_wh(v)
+        missing_wh = list(getattr(self.db, "last_missing_warehouse_items", []) or [])
         self.saved_order_no = ono_upd
         self.main_win.refresh_warehouse_badge()
+        msg_u = "تم التحديث وتحديث خصم المخزن."
+        if missing_wh:
+            msg_u += "\n\n⚠️ مواد غير معرفة في المخزن (لم يتم إنشاؤها تلقائياً ولم تُخصم):\n" + "\n".join(f"• {m}" for m in missing_wh)
         if crit:
             crit_lines = "\n".join(
                 f"• {nm}: المتبقي {rem:g} {u} (الحد الحرج {ma:g})" for nm, rem, u, ma in crit
             )
-            QMessageBox.warning(self, "تم التحديث · تنبيه مخزن حرج", f"تم التحديث وتعديل المخزن.\n\n⚠️ مواد وصلت للحد الحرج:\n{crit_lines}")
+            msg_u += f"\n\n⚠️ مواد وصلت للحد الحرج:\n{crit_lines}"
+        if missing_wh or crit:
+            QMessageBox.warning(self, "تم التحديث · تنبيه مخزن", msg_u)
         else:
-            QMessageBox.information(self, "تم", "تم التحديث وتحديث خصم المخزن")
+            QMessageBox.information(self, "تم", msg_u)
         self.main_win.refresh(select_order_no=ono_upd)
         self.main_win._schedule_auto_sync()
         self.accept()
@@ -9119,6 +10970,85 @@ class OrderEditorDialog(QDialog):
             self.accept()
 
 
+ORDERS_TABLE_COLUMNS: list[tuple[str, str, int, bool]] = [
+    # (key, header_label, default_width, locked_visible)
+    ("order_no", "رقم الطلب", 82, True),
+    ("customer", "العميل\nوالمحافظة", 190, False),
+    ("phone", "رقم الهاتف", 118, False),
+    ("specs", "المواصفات\n(قياس · موديل · لون)", 190, False),
+    ("doors", "الأبواب\nطلب / إنتاج / تسليم", 136, False),
+    ("jarjooba", "الجراجيب\nطلب / إنتاج / تسليم", 136, False),
+    ("covers", "الكفرات\nطلب / إنتاج / تسليم", 136, False),
+    ("dates", "التواريخ\nالطلب ← التسليم", 132, False),
+    ("status", "الحالة\nوالسراج", 162, False),
+    ("remaining", "المتبقي ($)", 108, False),
+]
+
+
+class _OrderTableDelegate(QStyledItemDelegate):
+    """Draws a crisp 3-color leading edge stripe and thin production progress bars."""
+
+    ROLE_STRIPE = int(Qt.ItemDataRole.UserRole) + 1
+    ROLE_PROG = int(Qt.ItemDataRole.UserRole) + 2
+    ROLE_BG = int(Qt.ItemDataRole.UserRole) + 3
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        is_sel = bool(option.state & QStyle.StateFlag.State_Selected)
+        bg_hex = index.data(self.ROLE_BG)
+        if not is_sel and bg_hex:
+            painter.save()
+            painter.fillRect(option.rect, QColor(str(bg_hex)))
+            painter.restore()
+        elif is_sel:
+            painter.save()
+            painter.fillRect(option.rect, QColor("#CCFBF1"))
+            painter.restore()
+        super().paint(painter, option, index)
+        view = self.parent()
+        stripe_hex = index.data(self.ROLE_STRIPE)
+        prog = index.data(self.ROLE_PROG)
+
+        painter.save()
+        rect = option.rect
+
+        # Draw 4px status stripe on the leading (right in RTL, left in LTR) visible column
+        if stripe_hex and view is not None and hasattr(view, "horizontalHeader"):
+            hdr = view.horizontalHeader()
+            first_vis = None
+            for v_pos in range(hdr.count()):
+                l_idx = hdr.logicalIndex(v_pos)
+                if not hdr.isSectionHidden(l_idx):
+                    first_vis = l_idx
+                    break
+            if first_vis is not None and index.column() == first_vis:
+                painter.fillRect(
+                    QRect(rect.right() - 4, rect.top() + 2, 4, max(0, rect.height() - 4)),
+                    QColor(str(stripe_hex)),
+                )
+
+        # Draw subtle 3px progress bar at the bottom of door/jarjooba/covers cells
+        if isinstance(prog, tuple) and len(prog) == 3:
+            ordered, produced, delivered = prog
+            denom = max(int(ordered or 0), int(produced or 0), int(delivered or 0))
+            if denom > 0:
+                pad_x = 8
+                bar_h = 3
+                bar_w = max(0, rect.width() - pad_x * 2)
+                bar_y = rect.bottom() - bar_h - 3
+                bar_x = rect.left() + pad_x
+                painter.fillRect(QRect(bar_x, bar_y, bar_w, bar_h), QColor("#E2E8F0"))
+                p_ratio = min(1.0, max(0.0, float(produced or 0) / float(denom)))
+                d_ratio = min(1.0, max(0.0, float(delivered or 0) / float(denom)))
+                if p_ratio > 0:
+                    pw = int(round(bar_w * p_ratio))
+                    p_col = QColor("#059669") if (ordered > 0 and produced >= ordered) else QColor("#0F766E")
+                    painter.fillRect(QRect(bar_x + bar_w - pw, bar_y, pw, bar_h), p_col)
+                if d_ratio > 0:
+                    dw = int(round(bar_w * d_ratio))
+                    painter.fillRect(QRect(bar_x + bar_w - dw, bar_y, dw, bar_h), QColor("#047857"))
+        painter.restore()
+
+
 class MainWindow(QMainWindow):
     def __init__(self, db: Optional[LegacyDoorsDB] = None, current_user: Optional[dict] = None) -> None:
         super().__init__()
@@ -9134,7 +11064,7 @@ class MainWindow(QMainWindow):
         self.visible_order_nos: list[str] = []
         self._sync_worker: Optional[CloudAutoSyncWorker] = None
 
-        self.setWindowTitle("برنامج ابواب - عطاء الوارث - بالدولار")
+        self.setWindowTitle("مجموعة مصانع عطاء الوارث- مصنع الابواب - برنامج الفواتير")
         self.resize(1460, 880)
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         self.setStyleSheet(MODERN_QSS)
@@ -9281,9 +11211,21 @@ class MainWindow(QMainWindow):
         hl.setContentsMargins(16, 0, 16, 0)
         hl.setSpacing(8)
 
-        brand = QLabel("عطاء الوارث · برنامج الأبواب ($)")
-        brand.setObjectName("BrandTitle")
-        hl.addWidget(brand)
+        logo_file = find_app_logo()
+        if logo_file is not None:
+            logo_lbl = QLabel()
+            logo_pix = QPixmap(str(logo_file)).scaled(
+                34,
+                34,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            if not logo_pix.isNull():
+                logo_lbl.setPixmap(logo_pix)
+                logo_lbl.setFixedSize(36, 36)
+                logo_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                hl.addWidget(logo_lbl)
+
 
         self.btn_new_order_top = QPushButton("+ طلب جديد")
         self.btn_new_order_top.setObjectName("PrimaryBtn")
@@ -9417,6 +11359,7 @@ class MainWindow(QMainWindow):
         self.filter_tabs: dict[str, QPushButton] = {}
         for k, label in [
             ("all", "الكل"),
+            ("finished_prod", "الإنتاج التام"),
             ("active", "قيد التصنيع"),
             ("overdue", "متأخر"),
             ("upcoming", "قريب"),
@@ -9430,12 +11373,12 @@ class MainWindow(QMainWindow):
             self.filter_tabs[k] = b
             top.addWidget(b)
 
-        top.addSpacing(10)
-        lbl_sort = QLabel("فلتر الترتيب:")
+        top.addSpacing(8)
+        lbl_sort = QLabel("الترتيب:")
         lbl_sort.setObjectName("FieldLabel")
         top.addWidget(lbl_sort)
         self.sort_combo = QComboBox()
-        self.sort_combo.setMinimumWidth(210)
+        self.sort_combo.setMinimumWidth(195)
         self.sort_combo.addItem("رقم الطلب (الأحدث أولاً)", "order_no_desc")
         self.sort_combo.addItem("رقم الطلب (الأقدم أولاً)", "order_no_asc")
         self.sort_combo.addItem("تاريخ الطلب (الأحدث أولاً)", "order_date_desc")
@@ -9443,6 +11386,12 @@ class MainWindow(QMainWindow):
         self.sort_combo.addItem("موعد التسليم (الأقرب أولاً)", "delivery_date_asc")
         self.sort_combo.currentIndexChanged.connect(lambda _i: self.refresh())
         top.addWidget(self.sort_combo)
+
+        self.btn_columns = QPushButton("الأعمدة ▾")
+        self.btn_columns.setObjectName("FilterTab")
+        self.btn_columns.setToolTip("إظهار أو إخفاء الأعمدة وإعادة الترتيب الافتراضي (يمكنك أيضاً سحب الأعمدة بالماوس)")
+        self.btn_columns.clicked.connect(self._open_columns_menu)
+        top.addWidget(self.btn_columns)
 
         top.addStretch(1)
         self.alert_banner = QPushButton("لا توجد تنبيهات - كلشي تمام")
@@ -9452,42 +11401,167 @@ class MainWindow(QMainWindow):
         top.addWidget(self.alert_banner)
         v.addLayout(top)
 
-        self.table = QTableWidget(0, 9)
-        self.table.setHorizontalHeaderLabels([
-            "رقم الطلب",
-            "العميل والهاتف",
-            "المواصفات",
-            "الأبواب (طلب/إنتاج/تسليم)",
-            "الجراجيب (طلب/إنتاج/تسليم)",
-            "الكفرات (طلب/إنتاج/تسليم)",
-            "ت.الطلب / ت.التسليم",
-            "الحالة والسراج",
-            "المتبقي ($)",
-        ])
+        self._orders_col_hidden: set[str] = set()
+        self._suppress_col_save = False
+
+        self.table = QTableWidget(0, len(ORDERS_TABLE_COLUMNS))
+        self.table.setHorizontalHeaderLabels([c[1] for c in ORDERS_TABLE_COLUMNS])
+        self.table.setItemDelegate(_OrderTableDelegate(self.table))
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setDragEnabled(False)
+        self.table.setDragDropMode(QAbstractItemView.DragDropMode.NoDragDrop)
+        self.table.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(42)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.table.setColumnWidth(0, 82)
-        self.table.setColumnWidth(2, 180)
-        self.table.setColumnWidth(3, 155)
-        self.table.setColumnWidth(4, 155)
-        self.table.setColumnWidth(5, 145)
-        self.table.setColumnWidth(6, 155)
-        self.table.setColumnWidth(7, 200)
-        self.table.setColumnWidth(8, 96)
+        self.table.verticalHeader().setDefaultSectionSize(46)
+        self.table.setAlternatingRowColors(False)
+        hdr = self.table.horizontalHeader()
+        hdr.setFixedHeight(48)
+        hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionsMovable(True)
+        hdr.setStyleSheet(
+            "QHeaderView::section { font-size: 12px; font-weight: 700; padding: 4px 6px; background: #F1F5F9; color: #0F172A; border: none; border-bottom: 1px solid #CBD5E1; border-left: 1px solid #E2E8F0; }"
+        )
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        for c_i, (_ck, _clbl, c_w, _locked) in enumerate(ORDERS_TABLE_COLUMNS):
+            if c_i != 1:
+                self.table.setColumnWidth(c_i, c_w)
+        self._load_orders_table_prefs()
+        hdr.sectionMoved.connect(self._on_orders_col_moved)
+        hdr.sectionResized.connect(self._on_orders_col_resized)
+
+        self.table.cellPressed.connect(self.on_row_clicked)
         self.table.cellClicked.connect(self.on_row_clicked)
         self.table.cellDoubleClicked.connect(self.on_row_double_clicked)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.on_table_context_menu)
         v.addWidget(self.table, 1)
 
-        self.table_footer_lbl = QLabel("نقرتين للتفاصيل الكاملة · كليك يمين للاستلام أو الإنتاج أو الدفعات أو التعديل")
+        self.table_footer_lbl = QLabel("نقرتين للتفاصيل · كليك يمين للإجراءات · اسحب عناوين الأعمدة لتغيير ترتيبها أو استخدم زر «الأعمدة»")
         self.table_footer_lbl.setObjectName("StatLabel")
         v.addWidget(self.table_footer_lbl)
         return card
+
+    def _load_orders_table_prefs(self) -> None:
+        self._suppress_col_save = True
+        try:
+            col_keys = [c[0] for c in ORDERS_TABLE_COLUMNS]
+            locked_keys = {c[0] for c in ORDERS_TABLE_COLUMNS if c[3]}
+            raw_hidden = self.db.get_setting("orders_col_hidden", "")
+            self._orders_col_hidden = set()
+            if raw_hidden:
+                try:
+                    arr_h = json.loads(raw_hidden)
+                    if isinstance(arr_h, list):
+                        self._orders_col_hidden = {str(x) for x in arr_h if str(x) in col_keys and str(x) not in locked_keys}
+                except Exception:
+                    pass
+            raw_widths = self.db.get_setting("orders_col_widths", "")
+            if raw_widths:
+                try:
+                    w_map = json.loads(raw_widths)
+                    if isinstance(w_map, dict):
+                        for idx, (ck, _lbl, _dw, _lk) in enumerate(ORDERS_TABLE_COLUMNS):
+                            if idx != 1 and ck in w_map:
+                                wv = _to_int(w_map[ck])
+                                if 45 <= wv <= 600:
+                                    self.table.setColumnWidth(idx, wv)
+                except Exception:
+                    pass
+            raw_order = self.db.get_setting("orders_col_order", "")
+            hdr = self.table.horizontalHeader()
+            if raw_order:
+                try:
+                    arr_o = json.loads(raw_order)
+                    if isinstance(arr_o, list):
+                        desired = [str(k) for k in arr_o if str(k) in col_keys]
+                        for k in col_keys:
+                            if k not in desired:
+                                desired.append(k)
+                        for target_vis, k in enumerate(desired):
+                            logical_idx = col_keys.index(k)
+                            cur_vis = hdr.visualIndex(logical_idx)
+                            if cur_vis != target_vis:
+                                hdr.moveSection(cur_vis, target_vis)
+                except Exception:
+                    pass
+            for idx, (ck, _lbl, _dw, locked) in enumerate(ORDERS_TABLE_COLUMNS):
+                if ck == "remaining":
+                    continue
+                self.table.setColumnHidden(idx, (not locked) and (ck in self._orders_col_hidden))
+        finally:
+            self._suppress_col_save = False
+
+    def _save_orders_table_prefs(self) -> None:
+        if self._suppress_col_save:
+            return
+        hdr = self.table.horizontalHeader()
+        col_keys = [c[0] for c in ORDERS_TABLE_COLUMNS]
+        order = [col_keys[hdr.logicalIndex(v)] for v in range(hdr.count())]
+        widths = {
+            ck: self.table.columnWidth(idx)
+            for idx, (ck, _lbl, _dw, _lk) in enumerate(ORDERS_TABLE_COLUMNS)
+            if idx != 1
+        }
+        self.db.set_setting("orders_col_order", json.dumps(order, ensure_ascii=False))
+        self.db.set_setting("orders_col_hidden", json.dumps(sorted(self._orders_col_hidden), ensure_ascii=False))
+        self.db.set_setting("orders_col_widths", json.dumps(widths, ensure_ascii=False))
+
+    def _on_orders_col_moved(self, _logical: int, _old_v: int, _new_v: int) -> None:
+        self._save_orders_table_prefs()
+        self.table.viewport().update()
+
+    def _on_orders_col_resized(self, _logical: int, _old_s: int, _new_s: int) -> None:
+        self._save_orders_table_prefs()
+
+    def _open_columns_menu(self) -> None:
+        menu = QMenu(self)
+        show_fin = self.has_perm("finance_view")
+        for idx, (ck, lbl, _dw, locked) in enumerate(ORDERS_TABLE_COLUMNS):
+            clean_lbl = lbl.replace("\n", " ")
+            act = menu.addAction(clean_lbl)
+            act.setCheckable(True)
+            is_vis = (not self.table.isColumnHidden(idx))
+            act.setChecked(is_vis)
+            if locked or (ck == "remaining" and not show_fin):
+                act.setEnabled(False)
+            else:
+                act.triggered.connect(lambda checked, c_key=ck, c_idx=idx: self._toggle_orders_column(c_key, c_idx, checked))
+        menu.addSeparator()
+        act_reset = menu.addAction("إظهار الكل وإعادة الترتيب الافتراضي")
+        act_reset.triggered.connect(self._reset_orders_columns)
+        menu.exec(self.btn_columns.mapToGlobal(QPoint(0, self.btn_columns.height())))
+
+    def _toggle_orders_column(self, col_key: str, col_idx: int, visible: bool) -> None:
+        if visible:
+            self._orders_col_hidden.discard(col_key)
+        else:
+            self._orders_col_hidden.add(col_key)
+        self.table.setColumnHidden(col_idx, not visible)
+        self._save_orders_table_prefs()
+        self.table.viewport().update()
+
+    def _reset_orders_columns(self) -> None:
+        self._suppress_col_save = True
+        try:
+            self._orders_col_hidden.clear()
+            hdr = self.table.horizontalHeader()
+            for idx, (ck, _lbl, c_w, _lk) in enumerate(ORDERS_TABLE_COLUMNS):
+                cur_vis = hdr.visualIndex(idx)
+                if cur_vis != idx:
+                    hdr.moveSection(cur_vis, idx)
+                if idx != 1:
+                    self.table.setColumnWidth(idx, c_w)
+                if ck == "remaining":
+                    self.table.setColumnHidden(idx, not self.has_perm("finance_view"))
+                else:
+                    self.table.setColumnHidden(idx, False)
+        finally:
+            self._suppress_col_save = False
+        self._save_orders_table_prefs()
+        self.table.viewport().update()
 
     def check_alerts(self, show_popup: bool = False) -> dict[str, tuple[str, str]]:
         today = date.today()
@@ -9636,6 +11710,12 @@ class MainWindow(QMainWindow):
 
     def _selected_order_no(self) -> str:
         row = self.table.currentRow()
+        if not (0 <= row < len(self.visible_order_nos)):
+            sel_model = self.table.selectionModel()
+            if sel_model is not None:
+                sel_rows = sel_model.selectedRows()
+                if sel_rows:
+                    row = sel_rows[0].row()
         if 0 <= row < len(self.visible_order_nos):
             return self.visible_order_nos[row]
         return ""
@@ -9686,9 +11766,34 @@ class MainWindow(QMainWindow):
             rows.sort(key=_ono_key, reverse=True)
 
         show_fin = self.has_perm("finance_view")
-        self.table.setColumnHidden(8, not show_fin)
+        rem_hidden = (not show_fin) or ("remaining" in getattr(self, "_orders_col_hidden", set()))
+        self.table.setColumnHidden(9, rem_hidden)
 
-        filtered: list[tuple[tuple, str, str]] = []
+        # Count invoices with manufactured quantities for the الإنتاج التام tab badge
+        finished_prod_count = 0
+        for row in rows:
+            _oid_c, ono_c = row[0], row[1]
+            dp_c, jp_c, kp_c = prod_map.get(str(ono_c), (0, 0, 0))
+            if dp_c > 0 or jp_c > 0 or kp_c > 0:
+                finished_prod_count += 1
+        fp_tab = self.filter_tabs.get("finished_prod")
+        if fp_tab is not None:
+            fp_tab.setText(f"الإنتاج التام ({finished_prod_count})" if finished_prod_count else "الإنتاج التام")
+
+        # 3 calm status colors for the mobile-style leading stripe
+        stripe_palette = {
+            "green": "#059669",   # مكتمل / مستلم / إنتاج تام مكتمل
+            "red": "#DC2626",     # متأخر عن موعد التسليم
+            "yellow": "#D97706",  # قيد التصنيع / قريب التسليم
+            "siraj": "#D97706",   # بانتظار البيع بالسراج
+        }
+
+        filtered: list[tuple[tuple, str, str, tuple, tuple, tuple, float]] = []
+        tot_prod_d = 0
+        tot_prod_j = 0
+        tot_prod_k = 0
+        tot_rem_usd = 0.0
+
         for row in rows:
             (
                 _oid, ono, cust, phone, gov, meas, mod, col,
@@ -9698,6 +11803,11 @@ class MainWindow(QMainWindow):
             dn, jn, kn = _to_int(dc), _to_int(jc), _to_int(kc)
             dgot, jgot, kgot = _to_int(dg), _to_int(jg), _to_int(kg)
             dp, jp_cnt, kp_cnt = prod_map.get(str(ono), (0, 0, 0))
+            has_prod = (dp > 0 or jp_cnt > 0 or kp_cnt > 0)
+            all_prod_done = (
+                (dn > 0 or jn > 0 or kn > 0)
+                and dp >= dn and jp_cnt >= jn and kp_cnt >= kn
+            )
             rem_qty = max(0, (dn - dgot) + (jn - jgot) + (kn - kgot))
             fully_rec = is_fully_received(dn, jn, kn, dgot, jgot, kgot)
             is_siraj_sold = _to_int(ssold) == 1
@@ -9712,6 +11822,8 @@ class MainWindow(QMainWindow):
                 else:
                     tag, atxt = "green", "تم ✅"
 
+            if self.current_status_filter == "finished_prod" and not has_prod:
+                continue
             if self.current_status_filter == "siraj_pending" and not pending_siraj:
                 continue
             if self.current_status_filter == "completed" and not fully_rec:
@@ -9723,64 +11835,99 @@ class MainWindow(QMainWindow):
             if self.current_status_filter == "active" and fully_rec:
                 continue
 
-            cust_parts = [str(cust or "")]
-            if str(phone or "").strip():
-                cust_parts.append(str(phone).strip())
+            cust_disp = str(cust or "")
             if str(gov or "").strip():
-                cust_parts.append(str(gov).strip())
-            cust_disp = " · ".join(cust_parts)
+                cust_disp += f" · {str(gov).strip()}"
+            phone_disp = str(phone or "").strip() or "-"
 
             spec_parts = [p for p in [str(meas or "").strip(), str(mod or "").strip(), str(col or "").strip()] if p]
             spec_disp = " · ".join(spec_parts) or "-"
 
-            d_cell = f"{dn} / {dp} / {dgot}" if (dn > 0 or dp > 0 or dgot > 0) else "-"
-            j_cell = f"{jn} / {jp_cnt} / {jgot}" if (jn > 0 or jp_cnt > 0 or jgot > 0) else "-"
-            k_cell = f"{kn} / {kp_cnt} / {kgot}" if (kn > 0 or kp_cnt > 0 or kgot > 0) else "-"
-            dates_cell = f"{str(odate or '-')} ← {str(dele or '-')}"
+            if self.current_status_filter == "finished_prod":
+                d_cell = f"مصنّع: {dp} / {dn}" if (dn > 0 or dp > 0) else "-"
+                j_cell = f"مصنّع: {jp_cnt} / {jn}" if (jn > 0 or jp_cnt > 0) else "-"
+                k_cell = f"مصنّع: {kp_cnt} / {kn}" if (kn > 0 or kp_cnt > 0) else "-"
+            else:
+                d_cell = f"{dn} / {dp} / {dgot}" if (dn > 0 or dp > 0 or dgot > 0) else "-"
+                j_cell = f"{jn} / {jp_cnt} / {jgot}" if (jn > 0 or jp_cnt > 0 or jgot > 0) else "-"
+                k_cell = f"{kn} / {kp_cnt} / {kgot}" if (kn > 0 or kp_cnt > 0 or kgot > 0) else "-"
+            dates_cell = f"{str(odate or '-')}\n← {str(dele or '-')}"
 
             if is_siraj_sold:
                 inv_part = f" #{sinv}" if str(sinv or "").strip() else ""
-                status_cell = f"{atxt} · مباع{inv_part}"
+                status_cell = f"{atxt}\nمباع بالسراج{inv_part}"
+            elif self.current_status_filter == "finished_prod":
+                p_lbl = "تصنيع مكتمل ✅" if all_prod_done else "تصنيع جزئي"
+                status_cell = f"{p_lbl}\n{atxt}"
             elif dgot > 0 or jgot > 0 or kgot > 0:
-                status_cell = f"مستلم جزئياً · {atxt}" if not fully_rec else atxt
+                status_cell = f"مستلم جزئياً\n{atxt}" if not fully_rec else atxt
             else:
-                status_cell = f"قيد التصنيع · {atxt}" if atxt not in ("-", "قيد التصنيع") else "قيد التصنيع"
+                status_cell = f"قيد التصنيع\n{atxt}" if atxt not in ("-", "قيد التصنيع") else "قيد التصنيع"
 
-            rem_cell = f"${_to_float(rem_usd):,.2f}" if show_fin else "-"
+            rem_f = _to_float(rem_usd)
+            rem_cell = f"${rem_f:,.2f}" if show_fin else "-"
+            tot_prod_d += dp
+            tot_prod_j += jp_cnt
+            tot_prod_k += kp_cnt
+            tot_rem_usd += rem_f
 
-            filtered.append(((ono, cust_disp, spec_disp, d_cell, j_cell, k_cell, dates_cell, status_cell, rem_cell), tag, str(ono)))
+            # Use green stripe for finished full production in الإنتاج التام view
+            row_stripe_tag = "green" if (self.current_status_filter == "finished_prod" and all_prod_done) else tag
+            filtered.append((
+                (ono, cust_disp, phone_disp, spec_disp, d_cell, j_cell, k_cell, dates_cell, status_cell, rem_cell),
+                row_stripe_tag,
+                str(ono),
+                (dn, dp, dgot),
+                (jn, jp_cnt, jgot),
+                (kn, kp_cnt, kgot),
+                rem_f,
+            ))
 
         self.table.setRowCount(len(filtered))
         self.visible_order_nos = []
         restore_row = -1
-        for r_idx, (vals, tag, ono_str) in enumerate(filtered):
+        for r_idx, (vals, tag, ono_str, d_prog, j_prog, k_prog, rem_f) in enumerate(filtered):
             self.visible_order_nos.append(ono_str)
             if prev_ono and ono_str == prev_ono:
                 restore_row = r_idx
-            bg = QColor("#FFFFFF")
-            if tag == "siraj":
-                bg = QColor("#EEF2FF")
-            elif tag == "red":
-                bg = QColor("#FFF1F2")
-            elif tag == "green":
-                bg = QColor("#ECFDF5")
 
+            if tag == "red":
+                bg = QColor("#FFF5F5")
+            elif tag == "green":
+                bg = QColor("#F7FEF9")
+            else:
+                bg = QColor("#FFFFFF") if (r_idx % 2 == 0) else QColor("#F8FAFC")
+
+            stripe_hex = stripe_palette.get(tag, "#D97706")
             for c_idx, val in enumerate(vals):
                 item = QTableWidgetItem(str(val or ""))
-                item.setBackground(bg)
+                item.setData(_OrderTableDelegate.ROLE_BG, bg.name())
+                item.setData(_OrderTableDelegate.ROLE_STRIPE, stripe_hex)
+                if c_idx == 4:
+                    item.setData(_OrderTableDelegate.ROLE_PROG, d_prog)
+                elif c_idx == 5:
+                    item.setData(_OrderTableDelegate.ROLE_PROG, j_prog)
+                elif c_idx == 6:
+                    item.setData(_OrderTableDelegate.ROLE_PROG, k_prog)
                 if c_idx != 1:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if c_idx == 8 and show_fin:
-                    rem_n = _to_float(str(val).replace("$", "").replace(",", ""))
-                    item.setForeground(QColor("#B91C1C") if rem_n > 0.01 else QColor("#047857"))
+                if c_idx == 9 and show_fin:
+                    item.setForeground(QColor("#B91C1C") if rem_f > 0.01 else QColor("#047857"))
+                    f_bold = item.font()
+                    f_bold.setBold(True)
+                    item.setFont(f_bold)
+                if c_idx == 8:
+                    item.setForeground(QColor("#991B1B") if tag == "red" else (QColor("#065F46") if tag == "green" else QColor("#92400E")))
                 self.table.setItem(r_idx, c_idx, item)
 
         if restore_row >= 0:
             self.table.selectRow(restore_row)
         self.table.verticalScrollBar().setValue(scroll_val)
 
+        fin_summary = f"  |  المتبقي الكلي: ${tot_rem_usd:,.2f}" if show_fin else ""
         self.table_footer_lbl.setText(
-            f"المعروض: {len(filtered)} طلب · نقرتين للتفاصيل الكاملة · كليك يمين للاستلام أو الإنتاج أو الدفعات أو التعديل"
+            f"المعروض: {len(filtered)} طلب  |  إجمالي المصنّع: {tot_prod_d} باب · {tot_prod_j} جرجوبة · {tot_prod_k} كفر{fin_summary}"
+            "   ·   اسحب عناوين الأعمدة للترتيب أو اضغط «الأعمدة» للإخفاء/الإظهار"
         )
 
     def _fetch_order_row(self, ono: str) -> Optional[tuple]:
@@ -9809,7 +11956,11 @@ class MainWindow(QMainWindow):
 
     def on_row_clicked(self, row: int, _col: int) -> None:
         if 0 <= row < len(self.visible_order_nos):
-            self.table.selectRow(row)
+            sel_model = self.table.selectionModel()
+            if sel_model is None or not sel_model.isRowSelected(row, self.table.rootIndex()):
+                self.table.selectRow(row)
+            if self.table.currentRow() != row:
+                self.table.setCurrentCell(row, _col)
 
     def on_row_double_clicked(self, row: int, _col: int) -> None:
         if not (0 <= row < len(self.visible_order_nos)):
@@ -9980,7 +12131,7 @@ class MainWindow(QMainWindow):
         self.btn_print_client.setVisible(self.has_perm("print_client") and can_finance)
         self.btn_print_prod.setVisible(self.has_perm("print_prod"))
         if hasattr(self, "table"):
-            self.table.setColumnHidden(8, not can_finance)
+            self.table.setColumnHidden(9, (not can_finance) or ("remaining" in getattr(self, "_orders_col_hidden", set())))
 
     def switch_user(self) -> None:
         dlg = LoginDialog(self.db, self)
@@ -10158,16 +12309,14 @@ class MainWindow(QMainWindow):
             rt = _to_float(rate or 1500) or 1500.0
             if str(curr).strip() == "$":
                 paid_usd = _to_float(paid_in)
-                paid_iqd = paid_usd * rt
+                paid_iqd = 0.0
             else:
                 paid_iqd = _to_float(paid_in)
                 paid_usd = paid_iqd / rt
-            rem_iqd = _to_float(rem_usd or 0) * rt
         except Exception:
             tot_usd = _to_float(price)
             paid_usd = 0.0
             paid_iqd = _to_float(paid_in)
-            rem_iqd = 0.0
             rt = 1500.0
 
         wm_path = BASE_DIR / "watermark.png"
@@ -10225,16 +12374,19 @@ class MainWindow(QMainWindow):
             if pay_logs:
                 pay_rows_html = []
                 for idx_p, (_, pdate, pamt, pcurr, prate, pusd, pnotes) in enumerate(pay_logs, start=1):
-                    amt_s = f"{_to_float(pamt):,.2f}" if str(pcurr).strip() == "$" else f"{_to_float(pamt):,.0f}"
+                    is_p_usd = str(pcurr).strip() == "$"
+                    amt_s = f"{_to_float(pamt):,.2f}" if is_p_usd else f"{_to_float(pamt):,.0f}"
+                    rt_s = "-" if is_p_usd else f"{_to_float(prate):,.0f}"
                     pay_rows_html.append(
                         f"<tr><td>{idx_p}</td><td>{pdate or '-'}</td><td>{amt_s} {pcurr or ''}</td>"
-                        f"<td>${_to_float(pusd):,.2f}</td><td>{pnotes or '-'}</td></tr>"
+                        f"<td>{rt_s}</td><td>${_to_float(pusd):,.2f}</td><td>{pnotes or '-'}</td></tr>"
                     )
+                pay_tot_usd = sum(_to_float(p[5]) for p in pay_logs)
                 sec_blocks.append(
                     f'<div class="batches-head"><div>سجل الدفعات المالية — طلب رقم: {ono}</div>'
-                    f'<div>إجمالي المدفوع: ${paid_usd:.2f} &nbsp; | &nbsp; المتبقي: {_to_float(rem_usd):.2f}$</div></div>'
+                    f'<div>إجمالي المدفوع: ${pay_tot_usd:,.2f} &nbsp; | &nbsp; المتبقي: {_to_float(rem_usd):,.2f}$</div></div>'
                     '<table class="batches">'
-                    '<tr><th>#</th><th>التاريخ</th><th>المبلغ المدفوع</th><th>المعادل ($)</th><th>ملاحظات</th></tr>'
+                    '<tr><th>#</th><th>التاريخ</th><th>المبلغ المدفوع</th><th>الصرف</th><th>المعادل ($)</th><th>ملاحظات</th></tr>'
                     + "".join(pay_rows_html)
                     + "</table>"
                 )
@@ -10246,13 +12398,18 @@ class MainWindow(QMainWindow):
 
         if mode == "client":
             title2 = "نسخة العميل - مع الاسعار"
+            is_dep_usd = str(curr).strip() == "$"
+            dep_line_html = (
+                f'العربون: {paid_usd:,.2f}$ &nbsp; | &nbsp; الباقي: {_to_float(rem_usd):,.2f}$'
+                if is_dep_usd
+                else f'العربون: {paid_iqd:,.0f} د.ع = {paid_usd:,.2f}$ (صرف {rt:,.0f}) &nbsp; | &nbsp; الباقي: {_to_float(rem_usd):,.2f}$'
+            )
             finance = (
                 f'<div class="finance">'
                 f'<div>سعر الباب: {price}$ &nbsp; | &nbsp; سعر الجرجوبة: {jp}$ &nbsp; | &nbsp; '
                 f'سعر الكفرات: {kp}$ &nbsp; | &nbsp; المالية: {mcount} × {mprice}$ = {_to_float(mcount)*_to_float(mprice):.2f}$ &nbsp; | &nbsp; '
-                f'المبلغ الكلي: {tot_usd:.2f}$ &nbsp; | &nbsp; سعر الصرف: {rt:,.0f} د.ع</div>'
-                f'<div>العربون: {paid_iqd:,.0f} د.ع = {paid_usd:.2f}$ (عملة العربون: {curr}) &nbsp; | &nbsp; '
-                f'الباقي: {_to_float(rem_usd):.2f}$ = {rem_iqd:,.0f} د.ع</div>'
+                f'المبلغ الكلي: {tot_usd:,.2f}$</div>'
+                f'<div>{dep_line_html}</div>'
                 f'<div>حالة الاستلام: {status_txt} &nbsp; | &nbsp; المستلم: ابواب {dg} - جراجيب {jg} - كفرات {kg} &nbsp; | &nbsp; المتبقي عدد: {rem_qty} &nbsp; | &nbsp; المستلم: {last_receiver_txt}</div>'
                 f'</div>'
             )
@@ -10557,10 +12714,20 @@ class MainWindow(QMainWindow):
 
 
 def main() -> None:
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ataa.alwareth.doors.app")
+        except Exception:
+            pass
+
     app = QApplication(sys.argv)
     app.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
     app.setFont(QFont("Segoe UI", 12))
     app.setStyleSheet(MODERN_QSS)
+
+    logo_file = find_app_logo()
+    if logo_file is not None:
+        app.setWindowIcon(QIcon(str(logo_file)))
 
     db = LegacyDoorsDB()
     if db.get_users_count() == 0:

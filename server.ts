@@ -40,9 +40,19 @@ interface SyncTombstones {
   orders: Record<string, string>;
   warehouseItems: Record<string, string>;
   bomRules: Record<string, string>;
+  trimBomRules?: Record<string, string>;
   productionStock: Record<string, string>;
   users: Record<string, string>;
   subLogs: Record<string, string>;
+}
+
+interface TrimBomRule {
+  id: string;
+  trimType: 'jarjooba' | 'covers';
+  calcMode: 'set' | 'meter';
+  maxLengthCm: number;
+  veneerQty: number;
+  updatedAt?: string;
 }
 
 interface AppDatabaseState {
@@ -51,6 +61,7 @@ interface AppDatabaseState {
   warehouseItems: WarehouseItem[];
   warehouseMovements: WarehouseMovement[];
   bomRules: BomRule[];
+  trimBomRules?: TrimBomRule[];
   productionStock: ProductionStockItem[];
   productionStockMovements: ProductionStockMovement[];
   users: StoredUserAccount[];
@@ -347,6 +358,7 @@ function emptyTombstones(): SyncTombstones {
     orders: {},
     warehouseItems: {},
     bomRules: {},
+    trimBomRules: {},
     productionStock: {},
     users: {},
     subLogs: {},
@@ -384,6 +396,7 @@ function normalizeLoadedDb(parsed: Partial<AppDatabaseState>): AppDatabaseState 
     warehouseItems: Array.isArray(parsed.warehouseItems) ? parsed.warehouseItems : fallback.warehouseItems,
     warehouseMovements: Array.isArray(parsed.warehouseMovements) ? parsed.warehouseMovements : [],
     bomRules: Array.isArray(parsed.bomRules) && parsed.bomRules.length > 0 ? parsed.bomRules : fallback.bomRules,
+    trimBomRules: Array.isArray(parsed.trimBomRules) ? parsed.trimBomRules : [],
     productionStock: Array.isArray(parsed.productionStock) ? parsed.productionStock : [],
     productionStockMovements: Array.isArray(parsed.productionStockMovements) ? parsed.productionStockMovements : [],
     users: Array.isArray(parsed.users) ? parsed.users : [],
@@ -394,6 +407,7 @@ function normalizeLoadedDb(parsed: Partial<AppDatabaseState>): AppDatabaseState 
       orders: rawTomb.orders && typeof rawTomb.orders === 'object' ? rawTomb.orders : {},
       warehouseItems: rawTomb.warehouseItems && typeof rawTomb.warehouseItems === 'object' ? rawTomb.warehouseItems : {},
       bomRules: rawTomb.bomRules && typeof rawTomb.bomRules === 'object' ? rawTomb.bomRules : {},
+      trimBomRules: rawTomb.trimBomRules && typeof rawTomb.trimBomRules === 'object' ? rawTomb.trimBomRules : {},
       productionStock: rawTomb.productionStock && typeof rawTomb.productionStock === 'object' ? rawTomb.productionStock : {},
       users: rawTomb.users && typeof rawTomb.users === 'object' ? rawTomb.users : {},
       subLogs: rawTomb.subLogs && typeof rawTomb.subLogs === 'object' ? rawTomb.subLogs : {},
@@ -2313,6 +2327,7 @@ async function startServer() {
       warehouseItems?: WarehouseItem[];
       warehouseMovements?: WarehouseMovement[];
       bomRules?: BomRule[];
+      trimBomRules?: TrimBomRule[];
       productionStock?: ProductionStockItem[];
       productionStockMovements?: ProductionStockMovement[];
       users?: StoredUserAccount[];
@@ -2338,6 +2353,7 @@ async function startServer() {
       orders: mergeTombDict(sTomb.orders, cTomb.orders),
       warehouseItems: mergeTombDict(sTomb.warehouseItems, cTomb.warehouseItems),
       bomRules: mergeTombDict(sTomb.bomRules, cTomb.bomRules),
+      trimBomRules: mergeTombDict(sTomb.trimBomRules || {}, cTomb.trimBomRules || {}),
       productionStock: mergeTombDict(sTomb.productionStock, cTomb.productionStock),
       users: mergeTombDict(sTomb.users, cTomb.users),
       subLogs: mergeTombDict(sTomb.subLogs, cTomb.subLogs),
@@ -2465,6 +2481,9 @@ async function startServer() {
       const delTs = mergedTombs.warehouseItems[nm] || '';
       const latestTs = tsMax(sIt?.updatedAt, cIt?.updatedAt);
       if (delTs && (!latestTs || delTs >= latestTs)) continue;
+      if (delTs && latestTs > delTs) {
+        delete mergedTombs.warehouseItems[nm];
+      }
 
       if (sIt && !cIt) {
         mergedWhItems.push(sIt);
@@ -2589,10 +2608,30 @@ async function startServer() {
       db.settings.maxUsersLimit = Math.max(0, Math.floor(body.settings.maxUsersLimit));
     }
 
+    // Merge Trim BOM rules (jarjooba & covers set/meter)
+    const clientTrimBoms = Array.isArray(body.trimBomRules) ? body.trimBomRules : [];
+    const sTrimMap = new Map((db.trimBomRules || []).map((t) => [t.id, t]));
+    const cTrimMap = new Map(clientTrimBoms.map((t) => [t.id, t]));
+    const allTrimIds = new Set([...sTrimMap.keys(), ...cTrimMap.keys()]);
+    const trimTombs = mergedTombs.trimBomRules || {};
+    const mergedTrimBoms: TrimBomRule[] = [];
+    for (const tid of allTrimIds) {
+      const delTs = trimTombs[tid] || '';
+      const sT = sTrimMap.get(tid);
+      const cT = cTrimMap.get(tid);
+      const latestTs = tsMax(sT?.updatedAt, cT?.updatedAt);
+      if (delTs && (!latestTs || delTs >= latestTs)) continue;
+      if (delTs && latestTs > delTs) delete trimTombs[tid];
+      if (sT && !cT) mergedTrimBoms.push(sT);
+      else if (!sT && cT) mergedTrimBoms.push(cT);
+      else if (sT && cT) mergedTrimBoms.push((cT.updatedAt || '') >= (sT.updatedAt || '') ? cT : sT);
+    }
+
     db.orders = mergedOrders;
     db.warehouseItems = mergedWhItems;
     db.warehouseMovements = mergedMovs;
     db.bomRules = mergedBoms.length > 0 ? mergedBoms : db.bomRules;
+    db.trimBomRules = mergedTrimBoms;
     db.productionStock = mergedPs;
     db.productionStockMovements = mergedPsMovs;
     if (mergedUsers.length > 0) db.users = mergedUsers;
@@ -2612,6 +2651,7 @@ async function startServer() {
       warehouseItems: db.warehouseItems,
       warehouseMovements: db.warehouseMovements,
       bomRules: db.bomRules,
+      trimBomRules: db.trimBomRules,
       productionStock: db.productionStock,
       productionStockMovements: db.productionStockMovements,
       users: db.users,
