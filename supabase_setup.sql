@@ -1497,9 +1497,131 @@ BEGIN
       RETURN jsonb_build_object('bomRules', v_boms);
     END;
 
+  ELSIF p_action = 'warehouseSaveLockType' THEN
+    IF NOT public._pwa_has_perm(v_user, 'warehouse') THEN RAISE EXCEPTION 'ليس لديك صلاحية إدارة المخزن.'; END IF;
+    DECLARE
+      v_locks jsonb := COALESCE(v_payload->'lockTypeItems', '[]'::jsonb);
+      v_lists jsonb := COALESCE(v_payload->'lists', '{}'::jsonb);
+      v_lid text := trim(COALESCE(p_body->>'id', ''));
+      v_name text := trim(COALESCE(p_body->>'name', ''));
+      v_qty numeric := GREATEST(0, COALESCE((p_body->>'qty')::numeric, 0));
+      v_min numeric := GREATEST(0, COALESCE((p_body->>'minAlert')::numeric, 0));
+      v_notes text := trim(COALESCE(p_body->>'notes', ''));
+      v_raw_img text := trim(COALESCE(p_body->>'imageData', ''));
+      v_safe_img text := CASE WHEN v_raw_img = '__KEEP__' THEN '__KEEP__' WHEN v_raw_img LIKE 'data:image/%' AND length(v_raw_img) <= 220000 THEN v_raw_img ELSE '' END;
+      v_idx int := -1; v_old jsonb := NULL; v_next_img text; v_lock_names jsonb := '[]'::jsonb;
+    BEGIN
+      IF v_name = '' THEN RAISE EXCEPTION 'يرجى إدخال اسم نوع الكيلون.'; END IF;
+      IF v_lid <> '' THEN
+        FOR i IN 0..GREATEST(-1, jsonb_array_length(v_locks) - 1) LOOP
+          IF (v_locks->i->>'id') = v_lid THEN v_idx := i; v_old := v_locks->i; EXIT; END IF;
+        END LOOP;
+      END IF;
+      IF v_idx < 0 THEN
+        FOR i IN 0..GREATEST(-1, jsonb_array_length(v_locks) - 1) LOOP
+          IF lower(trim(COALESCE(v_locks->i->>'name', ''))) = lower(v_name) THEN v_idx := i; v_old := v_locks->i; EXIT; END IF;
+        END LOOP;
+      END IF;
+      IF v_idx >= 0 THEN
+        v_next_img := CASE WHEN v_safe_img = '__KEEP__' OR (v_lid = '' AND v_safe_img = '') THEN COALESCE(v_old->>'imageData', '') ELSE v_safe_img END;
+        v_locks := jsonb_set(v_locks, ARRAY[v_idx::text], v_old || jsonb_build_object(
+          'name', v_name, 'qty', v_qty, 'minAlert', v_min, 'imageData', v_next_img, 'notes', v_notes, 'updatedAt', v_now_iso
+        ));
+      ELSE
+        IF v_lid = '' THEN v_lid := 'lock-' || substr(md5(random()::text || v_now_iso), 1, 8); END IF;
+        v_locks := v_locks || jsonb_build_array(jsonb_build_object(
+          'id', v_lid, 'name', v_name, 'qty', v_qty, 'minAlert', v_min,
+          'imageData', CASE WHEN v_safe_img = '__KEEP__' THEN '' ELSE v_safe_img END,
+          'notes', v_notes, 'updatedAt', v_now_iso
+        ));
+      END IF;
+      SELECT COALESCE(jsonb_agg(DISTINCT nm), '[]'::jsonb) INTO v_lock_names
+        FROM (SELECT trim(COALESCE(x->>'name', '')) AS nm FROM jsonb_array_elements(v_locks) x WHERE trim(COALESCE(x->>'name', '')) <> ''
+              UNION SELECT 'بدون') s;
+      v_lists := jsonb_set(v_lists, '{lockTypes}', v_lock_names, true);
+      v_payload := jsonb_set(jsonb_set(jsonb_set(v_payload, '{lockTypeItems}', v_locks, true), '{lists}', v_lists, true), '{listsUpdatedAt}', to_jsonb(v_now_iso), true);
+      PERFORM public._pwa_save_payload(v_payload);
+      RETURN jsonb_build_object('lockTypeItems', v_locks, 'lists', v_lists);
+    END;
+
+  ELSIF p_action = 'warehouseDeleteLockType' THEN
+    IF NOT public._pwa_has_perm(v_user, 'warehouse') THEN RAISE EXCEPTION 'ليس لديك صلاحية إدارة المخزن.'; END IF;
+    DECLARE
+      v_locks jsonb := COALESCE(v_payload->'lockTypeItems', '[]'::jsonb);
+      v_lists jsonb := COALESCE(v_payload->'lists', '{}'::jsonb);
+      v_lid text := trim(COALESCE(p_body->>'id', ''));
+      v_target jsonb := NULL; v_lock_names jsonb := '[]'::jsonb;
+    BEGIN
+      FOR i IN 0..GREATEST(-1, jsonb_array_length(v_locks) - 1) LOOP
+        IF (v_locks->i->>'id') = v_lid THEN v_target := v_locks->i; EXIT; END IF;
+      END LOOP;
+      IF v_target IS NULL THEN RAISE EXCEPTION 'نوع الكيلون غير موجود.'; END IF;
+      IF trim(COALESCE(v_target->>'name', '')) = 'بدون' THEN RAISE EXCEPTION 'لا يمكن حذف خيار «بدون».'; END IF;
+      SELECT COALESCE(jsonb_agg(x), '[]'::jsonb) INTO v_locks FROM jsonb_array_elements(v_locks) x WHERE (x->>'id') <> v_lid;
+      v_tombs := jsonb_set(v_tombs, ARRAY['lockTypeItems', v_lid], to_jsonb(v_now_iso), true);
+      SELECT COALESCE(jsonb_agg(DISTINCT nm), '[]'::jsonb) INTO v_lock_names
+        FROM (SELECT trim(COALESCE(x->>'name', '')) AS nm FROM jsonb_array_elements(v_locks) x WHERE trim(COALESCE(x->>'name', '')) <> ''
+              UNION SELECT 'بدون') s;
+      v_lists := jsonb_set(v_lists, '{lockTypes}', v_lock_names, true);
+      v_payload := jsonb_set(jsonb_set(jsonb_set(jsonb_set(v_payload, '{lockTypeItems}', v_locks, true), '{lists}', v_lists, true), '{listsUpdatedAt}', to_jsonb(v_now_iso), true), '{tombstones}', v_tombs, true);
+      PERFORM public._pwa_save_payload(v_payload);
+      RETURN jsonb_build_object('lockTypeItems', v_locks, 'lists', v_lists);
+    END;
+
   -- ========================
   -- 8. Production Surplus Stock (Requires production_stock perm)
   -- ========================
+  ELSIF p_action = 'addProductionStock' THEN
+    IF NOT public._pwa_has_perm(v_user, 'production_stock') THEN RAISE EXCEPTION 'ليس لديك صلاحية إدارة فائض الإنتاج.'; END IF;
+    DECLARE
+      v_raw_type text := trim(COALESCE(p_body->>'itemType', 'باب'));
+      v_type text := CASE WHEN v_raw_type = 'جرجوبة' THEN 'جرجوبة' WHEN v_raw_type IN ('كفرات', 'كفر') THEN 'كفرات' ELSE 'باب' END;
+      v_qty int := GREATEST(0, COALESCE((p_body->>'qty')::int, 0));
+      v_measure text := trim(COALESCE(p_body->>'measure', ''));
+      v_color text := trim(COALESCE(p_body->>'color', ''));
+      v_model text := trim(COALESCE(p_body->>'model', ''));
+      v_src text := COALESCE(NULLIF(trim(COALESCE(p_body->>'sourceOrderNo', '')), ''), 'إدخال يدوي');
+      v_cdate text := COALESCE(NULLIF(trim(COALESCE(p_body->>'createdDate', '')), ''), v_today);
+      v_notes text := trim(COALESCE(p_body->>'notes', ''));
+      v_incoming_ts text := COALESCE(NULLIF(trim(COALESCE(p_body->>'updatedAt', '')), ''), v_now_iso);
+      v_sid text := COALESCE(NULLIF(trim(COALESCE(p_body->>'id', '')), ''), 'ps-m-' || floor(extract(epoch FROM now()) * 1000)::bigint || '-' || v_qty);
+      v_sidx int := -1; v_existing jsonb := NULL; v_item jsonb; v_ps_out jsonb;
+    BEGIN
+      IF v_qty <= 0 THEN RAISE EXCEPTION 'يرجى إدخال عدد أكبر من صفر.'; END IF;
+      FOR i IN 0..GREATEST(-1, jsonb_array_length(v_ps) - 1) LOOP
+        IF (v_ps->i->>'id') = v_sid THEN v_existing := v_ps->i; v_sidx := i; EXIT; END IF;
+      END LOOP;
+      IF v_existing IS NOT NULL THEN
+        -- Latest-wins conflict resolution based on updatedAt timestamp
+        IF v_incoming_ts >= COALESCE(v_existing->>'updatedAt', '') THEN
+          v_item := v_existing || jsonb_build_object(
+            'itemType', v_type, 'measure', v_measure, 'color', v_color, 'model', v_model,
+            'qty', v_qty, 'sourceOrderNo', v_src, 'createdDate', v_cdate,
+            'notes', v_notes, 'updatedAt', v_incoming_ts
+          );
+          v_ps := jsonb_set(v_ps, ARRAY[v_sidx::text], v_item);
+          v_payload := jsonb_set(v_payload, '{productionStock}', v_ps);
+          PERFORM public._pwa_save_payload(v_payload);
+        END IF;
+      ELSE
+        v_item := jsonb_build_object(
+          'id', v_sid, 'itemType', v_type, 'measure', v_measure, 'color', v_color, 'model', v_model,
+          'qty', v_qty, 'sourceOrderNo', v_src, 'createdDate', v_cdate,
+          'notes', v_notes, 'updatedAt', v_incoming_ts
+        );
+        v_ps := jsonb_build_array(v_item) || v_ps;
+        v_ps_movs := jsonb_build_array(jsonb_build_object(
+          'id', 'psm-m-' || floor(extract(epoch FROM now()) * 1000)::bigint,
+          'stockId', v_sid, 'moveType', 'إدخال يدوي', 'qty', v_qty,
+          'moveDate', v_cdate, 'refOrderNo', v_src, 'notes', v_notes
+        )) || v_ps_movs;
+        v_payload := jsonb_set(jsonb_set(v_payload, '{productionStock}', v_ps), '{productionStockMovements}', v_ps_movs);
+        PERFORM public._pwa_save_payload(v_payload);
+      END IF;
+      SELECT COALESCE(jsonb_agg(s), '[]'::jsonb) INTO v_ps_out FROM jsonb_array_elements(v_ps) s WHERE COALESCE((s->>'qty')::int, 0) > 0;
+      RETURN jsonb_build_object('productionStock', v_ps_out, 'productionStockMovements', v_ps_movs);
+    END;
+
   ELSIF p_action = 'useProductionStock' THEN
     IF NOT public._pwa_has_perm(v_user, 'production_stock') THEN RAISE EXCEPTION 'ليس لديك صلاحية إدارة فائض الإنتاج.'; END IF;
     DECLARE
@@ -1579,8 +1701,49 @@ BEGIN
     END;
 
   -- ========================
-  -- 9. Users Admin (Strictly Requires users_admin perm)
+  -- 9. Self-Service Password Update & Users Admin
   -- ========================
+  ELSIF p_action = 'updateOwnProfile' THEN
+    DECLARE
+      v_uid bigint := (v_user->>'id')::bigint;
+      v_uidx int := -1; v_target jsonb := NULL;
+      v_cur_pw text := COALESCE(p_body->>'currentPassword', '');
+      v_new_pw text := COALESCE(p_body->>'newPassword', '');
+      v_full_name text := trim(COALESCE(p_body->>'fullName', ''));
+      v_salt text; v_hash text;
+    BEGIN
+      FOR i IN 0..GREATEST(-1, jsonb_array_length(v_users) - 1) LOOP
+        IF ((v_users->i->>'id')::bigint) = v_uid THEN v_target := v_users->i; v_uidx := i; EXIT; END IF;
+      END LOOP;
+      IF v_target IS NULL THEN RAISE EXCEPTION 'الحساب غير موجود.'; END IF;
+      IF length(v_new_pw) > 0 THEN
+        IF NOT public._pwa_verify_password(v_cur_pw, v_target->>'passwordHash', v_target->>'passwordSalt') THEN
+          RAISE EXCEPTION 'كلمة المرور الحالية غير صحيحة.';
+        END IF;
+        IF length(v_new_pw) < 4 THEN
+          RAISE EXCEPTION 'كلمة المرور الجديدة يجب أن تكون 4 أحرف على الأقل.';
+        END IF;
+        v_salt := encode(gen_random_bytes(16), 'hex');
+        v_hash := public._pwa_sha256_salted(v_new_pw, v_salt);
+        v_target := v_target || jsonb_build_object(
+          'passwordHash', v_hash,
+          'passwordSalt', v_salt,
+          'updatedAt', v_now_iso
+        );
+      END IF;
+      IF length(v_full_name) > 0 THEN
+        v_target := v_target || jsonb_build_object(
+          'fullName', v_full_name,
+          'updatedAt', v_now_iso
+        );
+      END IF;
+      -- Never allow changing username (login ID) via self-service
+      v_users := jsonb_set(v_users, ARRAY[v_uidx::text], v_target);
+      v_payload := jsonb_set(v_payload, '{users}', v_users);
+      PERFORM public._pwa_save_payload(v_payload);
+      RETURN jsonb_build_object('user', public._pwa_to_public_user(v_target));
+    END;
+
   ELSIF p_action = 'usersGet' THEN
     IF NOT public._pwa_has_perm(v_user, 'users_admin') THEN RAISE EXCEPTION 'ليس لديك صلاحية إدارة الحسابات.'; END IF;
     SELECT COALESCE(jsonb_agg(public._pwa_to_public_user(u)), '[]'::jsonb) INTO v_arr FROM jsonb_array_elements(v_users) u;

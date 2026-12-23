@@ -39,6 +39,7 @@ import {
   DeliveryStatus,
   DoorOrder,
   DropdownLists,
+  LockTypeItem,
   PaymentLog,
   PrintMode,
   ProductionLog,
@@ -1578,7 +1579,7 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
               <div
                 className={`${
                   order.doorImage ? 'sm:col-span-3' : 'sm:col-span-4'
-                } grid grid-cols-2 sm:grid-cols-4 border border-slate-300 rounded-lg divide-x divide-x-reverse divide-slate-200 bg-slate-50`}
+                } grid grid-cols-3 border border-slate-300 rounded-lg divide-x divide-x-reverse divide-slate-200 bg-slate-50`}
               >
                 <div className="p-3">
                   <div className="text-[11px] text-slate-500">المبلغ الكلي ($)</div>
@@ -1587,21 +1588,15 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
                   </div>
                 </div>
                 <div className="p-3">
-                  <div className="text-[11px] text-slate-500">العربون ($)</div>
+                  <div className="text-[11px] text-slate-500">العربون / المدفوع ($)</div>
                   <div className="font-mono-tabular text-base font-bold text-emerald-700">
                     ${formatUsd(calc.depositUsd)}
                   </div>
                 </div>
                 <div className="p-3">
-                  <div className="text-[11px] text-slate-500">الباقي ($)</div>
+                  <div className="text-[11px] text-slate-500">المتبقي ($)</div>
                   <div className="font-mono-tabular text-base font-bold text-rose-700">
                     ${formatUsd(calc.remainingUsd)}
-                  </div>
-                </div>
-                <div className="p-3">
-                  <div className="text-[11px] text-slate-500">الباقي (د.ع)</div>
-                  <div className="font-mono-tabular text-base font-bold text-rose-700">
-                    {formatIqd(calc.remainingIqd)}
                   </div>
                 </div>
               </div>
@@ -2361,16 +2356,15 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
 
           {/* Financials & Door Image */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-start">
-            <div className="sm:col-span-2 grid grid-cols-2 gap-3 border border-slate-200 rounded-xl p-3.5 bg-white">
+            <div className="sm:col-span-2 grid grid-cols-3 gap-3 border border-slate-200 rounded-xl p-3.5 bg-white">
               {canFinance ? (
                 <>
                   <div><span className="text-slate-500 block">المبلغ الكلي ($)</span><strong className="font-mono-tabular text-sm text-slate-900">${formatUsd(calc.totalUsd)}</strong></div>
                   <div><span className="text-slate-500 block">إجمالي المدفوع / العربون ($)</span><strong className="font-mono-tabular text-sm text-emerald-700">${formatUsd(calc.depositUsd)}</strong></div>
-                  <div><span className="text-slate-500 block">الباقي ($)</span><strong className="font-mono-tabular text-sm text-rose-700">${formatUsd(calc.remainingUsd)}</strong></div>
-                  <div><span className="text-slate-500 block">الباقي (د.ع)</span><strong className="font-mono-tabular text-sm text-rose-700">{formatIqd(calc.remainingIqd)} د.ع</strong></div>
+                  <div><span className="text-slate-500 block">المتبقي ($)</span><strong className="font-mono-tabular text-sm text-rose-700">${formatUsd(calc.remainingUsd)}</strong></div>
 
                   {paymentLogs.length > 0 && (
-                    <div className="col-span-2 pt-2 border-t border-slate-100">
+                    <div className="col-span-3 pt-2 border-t border-slate-100">
                       <div className="flex items-center justify-between mb-1.5">
                         <span className="font-bold text-slate-700">سجل الدفعات ({paymentLogs.length})</span>
                         {canPayments && (
@@ -2391,7 +2385,11 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
                           <div key={pl.id} className="px-2.5 py-1.5 flex items-center justify-between gap-2 font-mono-tabular">
                             <span className="text-slate-600">{pl.date}</span>
                             <span className="font-bold text-emerald-700">${formatUsd(pl.amountUsd)}</span>
-                            <span className="text-slate-500 truncate max-w-[160px] font-sans">{pl.notes || (pl.currency === 'IQD' ? `${formatIqd(pl.amount)} د.ع` : 'دولار')}</span>
+                            <span className="text-slate-500 truncate max-w-[200px] font-sans">
+                              {pl.currency === 'IQD'
+                                ? `${formatIqd(pl.amount)} د.ع (صرف ${formatIqd(pl.exchangeRate)})${pl.notes ? ` · ${pl.notes}` : ''}`
+                                : pl.notes || 'دولار'}
+                            </span>
                           </div>
                         ))}
                       </div>
@@ -2399,10 +2397,10 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
                   )}
                 </>
               ) : (
-                <div className="col-span-2 text-slate-500">البيانات المالية مخفية حسب صلاحية الحساب الحالي.</div>
+                <div className="col-span-3 text-slate-500">البيانات المالية مخفية حسب صلاحية الحساب الحالي.</div>
               )}
 
-              <div className="col-span-2 pt-2 border-t border-slate-100">
+              <div className="col-span-3 pt-2 border-t border-slate-100">
                 <span className="text-slate-500 block mb-0.5">تفاصيل وملاحظات إضافية</span>
                 <p className="text-slate-800">{order.notes || 'لا توجد تفاصيل إضافية'}</p>
               </div>
@@ -2825,6 +2823,16 @@ interface WarehouseModalProps {
   items: WarehouseItem[];
   movements: WarehouseMovement[];
   bomRules: BomRule[];
+  lockTypeItems?: LockTypeItem[];
+  onSaveLockType?: (payload: {
+    id?: string;
+    name: string;
+    qty: number;
+    minAlert: number;
+    imageData?: string;
+    notes?: string;
+  }) => Promise<boolean> | void;
+  onDeleteLockType?: (id: string) => Promise<boolean> | void;
   onAddIncoming: (
     name: string,
     unit: string,
@@ -2859,6 +2867,9 @@ export const WarehouseModal: React.FC<WarehouseModalProps> = ({
   items,
   movements,
   bomRules,
+  lockTypeItems = [],
+  onSaveLockType,
+  onDeleteLockType,
   onAddIncoming,
   onAddConsumed,
   onDeleteItem,
@@ -2869,7 +2880,15 @@ export const WarehouseModal: React.FC<WarehouseModalProps> = ({
   onResetDefaults,
   onClose,
 }) => {
-  const [tab, setTab] = useState<'balance' | 'incoming' | 'consumed' | 'bom' | 'preview'>('balance');
+  const [tab, setTab] = useState<'balance' | 'incoming' | 'consumed' | 'bom' | 'preview' | 'locks'>('balance');
+  const lockImgInputRef = React.useRef<HTMLInputElement>(null);
+  const [lockEditId, setLockEditId] = useState<string>('');
+  const [lockName, setLockName] = useState('');
+  const [lockQty, setLockQty] = useState(0);
+  const [lockMin, setLockMin] = useState(0);
+  const [lockNotes, setLockNotes] = useState('');
+  const [lockImageData, setLockImageData] = useState('');
+  const [lockError, setLockError] = useState<string | null>(null);
   const [balanceFilter, setBalanceFilter] = useState<
     'all' | 'shared' | 'veneer' | 'edge_band' | 'face_large' | 'face_small' | 'critical'
   >('all');
@@ -3538,6 +3557,7 @@ export const WarehouseModal: React.FC<WarehouseModalProps> = ({
                 { id: 'consumed', label: 'الصرف والحركات' },
                 { id: 'bom', label: 'تركيبة المواد' },
                 { id: 'preview', label: 'معاينة وحاسبة الباب الكامل' },
+                { id: 'locks', label: `8) أنواع الكيلونات (${lockTypeItems.length})` },
               ].map((t) => (
                 <button
                   key={t.id}
@@ -5418,6 +5438,265 @@ export const WarehouseModal: React.FC<WarehouseModalProps> = ({
               </div>
             );
           })()}
+
+          {tab === 'locks' && (() => {
+            const resetLockForm = () => {
+              setLockEditId('');
+              setLockName('');
+              setLockQty(0);
+              setLockMin(0);
+              setLockNotes('');
+              setLockImageData('');
+              setLockError(null);
+            };
+
+            const handleLockImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+              const file = e.target.files?.[0];
+              e.target.value = '';
+              if (!file) return;
+              try {
+                const compressed = await compressImageToDataUrl(file, 600, 60 * 1024);
+                if (compressed) setLockImageData(compressed);
+              } catch {
+                setLockError('تعذّر قراءة الصورة المختارة.');
+              }
+            };
+
+            const handleSaveLock = async (e: React.FormEvent) => {
+              e.preventDefault();
+              const nm = lockName.trim();
+              if (!nm) {
+                setLockError('يرجى إدخال اسم نوع الكيلون.');
+                return;
+              }
+              if (!onSaveLockType) return;
+              setLockError(null);
+              const ok = await onSaveLockType({
+                id: lockEditId || undefined,
+                name: nm,
+                qty: Math.max(0, Number(lockQty) || 0),
+                minAlert: Math.max(0, Number(lockMin) || 0),
+                imageData: lockImageData,
+                notes: lockNotes.trim(),
+              });
+              if (ok !== false) resetLockForm();
+            };
+
+            return (
+              <div className="space-y-4">
+                <div className="border border-slate-200 rounded-xl p-3.5 bg-slate-50/70 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900">
+                        8) كتالوج أنواع الكيلونات (يدوي — بدون خصم تلقائي)
+                      </h3>
+                      <p className="text-[11px] text-slate-500">
+                        تُستخدم هذه القائمة لاختيار نوع الكيلون وعرض صورته والعدد المتوفر داخل الطلبات. يتم تعديل العدد يدوياً فقط.
+                      </p>
+                    </div>
+                    {lockEditId && (
+                      <button
+                        type="button"
+                        onClick={resetLockForm}
+                        className="px-3 py-1 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 cursor-pointer"
+                      >
+                        إضافة نوع جديد
+                      </button>
+                    )}
+                  </div>
+
+                  <form onSubmit={(e) => void handleSaveLock(e)} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 items-end">
+                    <div className="lg:col-span-2">
+                      <label className="block text-[11px] font-bold text-slate-700 mb-1">اسم نوع الكيلون</label>
+                      <input
+                        type="text"
+                        value={lockName}
+                        onChange={(e) => setLockName(e.target.value)}
+                        placeholder="مثال: كيلون تركي ملكي"
+                        className="w-full h-9 px-2.5 bg-white border border-slate-300 rounded-lg text-xs font-semibold"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 mb-1">العدد المتوفر</label>
+                      <input
+                        type="number"
+                        min={0}
+                        step="1"
+                        value={lockQty}
+                        onChange={(e) => setLockQty(Math.max(0, Number(e.target.value) || 0))}
+                        className="w-full h-9 px-2.5 bg-white border border-slate-300 rounded-lg text-xs font-mono-tabular font-bold"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 mb-1">حد التنبيه</label>
+                      <input
+                        type="number"
+                        min={0}
+                        step="1"
+                        value={lockMin}
+                        onChange={(e) => setLockMin(Math.max(0, Number(e.target.value) || 0))}
+                        className="w-full h-9 px-2.5 bg-white border border-slate-300 rounded-lg text-xs font-mono-tabular"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        ref={lockImgInputRef}
+                        type="file"
+                        accept="image/*"
+                        onChange={(e) => void handleLockImageUpload(e)}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => lockImgInputRef.current?.click()}
+                        className="h-9 px-2.5 flex-1 inline-flex items-center justify-center gap-1 bg-white border border-slate-300 rounded-lg text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>{lockImageData ? 'تغيير الصورة' : 'صورة الشكل'}</span>
+                      </button>
+                      {lockImageData && (
+                        <button
+                          type="button"
+                          onClick={() => setLockImageData('')}
+                          title="إزالة الصورة"
+                          className="h-9 w-9 inline-flex items-center justify-center rounded-lg border border-rose-200 text-rose-600 bg-white hover:bg-rose-50 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    <div className="sm:col-span-2 lg:col-span-4 flex items-center gap-2.5">
+                      {lockImageData && (
+                        <img
+                          src={lockImageData}
+                          alt="معاينة الكيلون"
+                          className="w-10 h-10 rounded-lg object-cover border border-slate-300 bg-white shrink-0"
+                        />
+                      )}
+                      <input
+                        type="text"
+                        value={lockNotes}
+                        onChange={(e) => setLockNotes(e.target.value)}
+                        placeholder="ملاحظات اختيارية (القياس، المنشأ، اللون...)"
+                        className="flex-1 h-9 px-2.5 bg-white border border-slate-300 rounded-lg text-xs"
+                      />
+                    </div>
+                    <div>
+                      <button
+                        type="submit"
+                        disabled={!onSaveLockType}
+                        className="w-full h-9 px-3 bg-teal-700 text-white rounded-lg text-xs font-bold hover:bg-teal-800 disabled:opacity-50 cursor-pointer"
+                      >
+                        {lockEditId ? 'تحديث الكيلون' : 'حفظ وإضافة'}
+                      </button>
+                    </div>
+                  </form>
+
+                  {lockError && (
+                    <div className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-1.5">
+                      {lockError}
+                    </div>
+                  )}
+                </div>
+
+                <div className="border border-slate-200 rounded-xl overflow-x-auto bg-white">
+                  <table className="w-full text-right border-collapse min-w-[560px]">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-600">
+                      <tr>
+                        <th className="py-2 px-3 w-16 text-center">الشكل</th>
+                        <th className="py-2 px-3">اسم الكيلون</th>
+                        <th className="py-2 px-3 text-center">العدد</th>
+                        <th className="py-2 px-3 text-center">حد التنبيه</th>
+                        <th className="py-2 px-3 text-center">الحالة</th>
+                        <th className="py-2 px-3">ملاحظات</th>
+                        <th className="py-2 px-3 text-center w-24">إجراء</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-xs">
+                      {lockTypeItems.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="py-8 text-center text-slate-400">
+                            لا توجد أنواع كيلونات مضافة بعد.
+                          </td>
+                        </tr>
+                      ) : (
+                        lockTypeItems.map((lk) => {
+                          const isNone = lk.name.trim() === 'بدون';
+                          const isLow = !isNone && lk.minAlert > 0 && lk.qty <= lk.minAlert;
+                          return (
+                            <tr key={lk.id} className="hover:bg-slate-50/70">
+                              <td className="py-2 px-3 text-center">
+                                {lk.imageData ? (
+                                  <img
+                                    src={lk.imageData}
+                                    alt={lk.name}
+                                    className="w-10 h-10 rounded-lg object-cover border border-slate-200 mx-auto"
+                                  />
+                                ) : (
+                                  <div className="w-10 h-10 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-400 mx-auto">
+                                    <ImageIcon className="w-4 h-4" />
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-2 px-3 font-bold text-slate-900">{lk.name}</td>
+                              <td className="py-2 px-3 text-center font-mono-tabular font-bold text-slate-900">
+                                {isNone ? '—' : lk.qty}
+                              </td>
+                              <td className="py-2 px-3 text-center font-mono-tabular text-slate-500">
+                                {isNone ? '—' : lk.minAlert}
+                              </td>
+                              <td className="py-2 px-3 text-center">
+                                {isNone ? (
+                                  <span className="text-slate-400">—</span>
+                                ) : isLow ? (
+                                  <span className="text-rose-700 font-bold">ناقص</span>
+                                ) : (
+                                  <span className="text-emerald-700 font-semibold">متوفر</span>
+                                )}
+                              </td>
+                              <td className="py-2 px-3 text-slate-600 max-w-[200px] truncate">
+                                {lk.notes || '—'}
+                              </td>
+                              <td className="py-2 px-3 text-center">
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setLockEditId(lk.id);
+                                      setLockName(lk.name);
+                                      setLockQty(lk.qty);
+                                      setLockMin(lk.minAlert);
+                                      setLockNotes(lk.notes || '');
+                                      setLockImageData(lk.imageData || '');
+                                      setLockError(null);
+                                    }}
+                                    className="p-1.5 rounded-md text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 cursor-pointer"
+                                    title="تعديل"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </button>
+                                  {!isNone && onDeleteLockType && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void onDeleteLockType(lk.id)}
+                                      className="p-1.5 rounded-md text-slate-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                                      title="حذف"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
         </div>
       </div>
     </div>
@@ -5478,7 +5757,6 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
     [logs]
   );
   const remainingUsd = Math.max(0, totalUsd - totalPaidUsd);
-  const remainingIqd = Math.round(remainingUsd * defaultRate);
 
   const syncOrderDeposit = (nextLogs: PaymentLog[]) => {
     const sumUsd = nextLogs.reduce((s, l) => s + Math.max(0, Number(l.amountUsd) || 0), 0);
@@ -5495,7 +5773,11 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
       setFormError('يرجى إدخال مبلغ الدفعة أكبر من صفر.');
       return;
     }
-    const effectiveRate = payCurrency === 'USD' ? 1 : payRate > 0 ? payRate : defaultRate;
+    if (payCurrency === 'IQD' && (!Number.isFinite(payRate) || payRate <= 0)) {
+      setFormError('يرجى إدخال سعر صرف صحيح أكبر من صفر عند الدفع بالدينار.');
+      return;
+    }
+    const effectiveRate = payCurrency === 'USD' ? 1 : payRate;
     const usdEquivalent = payCurrency === 'USD' ? payAmount : payAmount / effectiveRate;
     setFormError(null);
 
@@ -5506,7 +5788,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
         date: payDate || new Date().toISOString().slice(0, 10),
         amount: payAmount,
         currency: payCurrency,
-        exchangeRate: payCurrency === 'USD' ? defaultRate : effectiveRate,
+        exchangeRate: payCurrency === 'USD' ? 1 : effectiveRate,
         amountUsd: Number(usdEquivalent.toFixed(2)),
         notes: payNotes.trim(),
       },
@@ -5558,8 +5840,8 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
         </div>
 
         <div className="p-4 sm:p-5 space-y-4 overflow-y-auto text-sm">
-          {/* Summary Bar */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 border border-slate-200 rounded-xl divide-y sm:divide-y-0 sm:divide-x sm:divide-x-reverse divide-slate-200 bg-slate-50">
+          {/* Summary Bar (USD-only) */}
+          <div className="grid grid-cols-3 border border-slate-200 rounded-xl divide-x divide-x-reverse divide-slate-200 bg-slate-50">
             <div className="p-3">
               <div className="text-xs text-slate-500">المبلغ الكلي ($)</div>
               <div className="font-mono-tabular text-base font-bold text-slate-900">
@@ -5576,12 +5858,6 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
               <div className="text-xs text-slate-500">المتبقي ($)</div>
               <div className="font-mono-tabular text-base font-bold text-rose-700">
                 ${formatUsd(remainingUsd)}
-              </div>
-            </div>
-            <div className="p-3">
-              <div className="text-xs text-slate-500">المتبقي (د.ع)</div>
-              <div className="font-mono-tabular text-base font-bold text-rose-700">
-                {formatIqd(remainingIqd)}
               </div>
             </div>
           </div>

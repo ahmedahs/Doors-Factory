@@ -128,6 +128,16 @@ export interface BomRule {
   updatedAt?: string;
 }
 
+export interface LockTypeItem {
+  id: string;
+  name: string;
+  qty: number;
+  minAlert: number;
+  imageData?: string;
+  notes?: string;
+  updatedAt?: string;
+}
+
 export interface OrderCalculations {
   doorsSubtotalUsd: number;
   jarjoobaSubtotalUsd: number;
@@ -164,10 +174,21 @@ export interface FilterState {
   searchQuery: string;
   month: string;
   year: string;
+  day?: string;
   showDoors: boolean;
   showJarjooba: boolean;
   showCovers: boolean;
-  statusFilter: 'all' | 'active' | 'overdue' | 'upcoming' | 'completed' | 'siraj_pending';
+  statusFilter:
+    | 'all'
+    | 'not_started'
+    | 'in_progress'
+    | 'finished_prod'
+    | 'partial_deliv'
+    | 'active'
+    | 'overdue'
+    | 'upcoming'
+    | 'completed'
+    | 'siraj_pending';
   sortBy?: OrderSortOption;
 }
 
@@ -226,7 +247,7 @@ export interface ProductionStockItem {
 export interface ProductionStockMovement {
   id: string;
   stockId: string;
-  moveType: 'استخدام لطلب' | 'تعديل جرد' | 'مسح';
+  moveType: 'إدخال يدوي' | 'استخدام لطلب' | 'تعديل جرد' | 'مسح';
   qty: number;
   moveDate: string;
   refOrderNo: string;

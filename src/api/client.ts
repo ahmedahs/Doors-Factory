@@ -6,6 +6,7 @@ import {
   DeliveryStatus,
   DoorOrder,
   DropdownLists,
+  LockTypeItem,
   PaymentLog,
   ProductionLog,
   ProductionStockItem,
@@ -31,6 +32,7 @@ export interface BootstrapResponse {
   warehouseItems: WarehouseItem[];
   warehouseMovements: WarehouseMovement[];
   bomRules: BomRule[];
+  lockTypeItems?: LockTypeItem[];
   lists: DropdownLists;
   productionStock: ProductionStockItem[];
   productionStockMovements: ProductionStockMovement[];
@@ -52,6 +54,7 @@ export interface BootstrapDeltaResponse {
   warehouseItems?: WarehouseItem[];
   warehouseMovements?: WarehouseMovement[];
   bomRules?: BomRule[];
+  lockTypeItems?: LockTypeItem[];
   lists?: DropdownLists;
   productionStock?: ProductionStockItem[];
   productionStockMovements?: ProductionStockMovement[];
@@ -168,6 +171,15 @@ const httpApi = {
     }),
   logout: () => apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
   getMe: () => apiFetch<{ user: PublicUserAccount }>('/api/auth/me'),
+  updateOwnProfile: (payload: {
+    fullName: string;
+    currentPassword?: string;
+    newPassword?: string;
+  }) =>
+    apiFetch<{ user: PublicUserAccount; token?: string }>('/api/auth/profile', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   getBootstrap: () => apiFetch<BootstrapResponse>('/api/bootstrap'),
 
@@ -355,11 +367,48 @@ const httpApi = {
       method: 'DELETE',
     }),
 
+  warehouseSaveLockType: (payload: {
+    id?: string;
+    name: string;
+    qty: number;
+    minAlert: number;
+    imageData?: string;
+    notes?: string;
+  }) =>
+    apiFetch<{ lockTypeItems: LockTypeItem[]; lists: DropdownLists }>('/api/warehouse/lock-types', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  warehouseDeleteLockType: (id: string) =>
+    apiFetch<{ lockTypeItems: LockTypeItem[]; lists: DropdownLists }>(
+      `/api/warehouse/lock-types/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+
   warehouseResetDefaults: () =>
     apiFetch<{ warehouseItems: WarehouseItem[]; bomRules: BomRule[] }>(
       '/api/warehouse/reset-defaults',
       { method: 'POST' }
     ),
+
+  addProductionStock: (payload: {
+    itemType: 'باب' | 'جرجوبة' | 'كفرات';
+    measure: string;
+    color: string;
+    model: string;
+    qty: number;
+    sourceOrderNo: string;
+    createdDate: string;
+    notes?: string;
+  }) =>
+    apiFetch<{
+      productionStock: ProductionStockItem[];
+      productionStockMovements: ProductionStockMovement[];
+    }>('/api/production-stock', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   useProductionStock: (stockId: string, payload: { qty: number; targetOrderNo: string; notes?: string }) =>
     apiFetch<{

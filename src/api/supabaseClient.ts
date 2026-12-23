@@ -7,6 +7,7 @@ import type {
   DeliveryStatus,
   DoorOrder,
   DropdownLists,
+  LockTypeItem,
   PaymentLog,
   ProductionLog,
   ProductionStockItem,
@@ -139,6 +140,16 @@ export const supabaseApi = {
     callRpc<{ user: PublicUserAccount }>('pwa_me', {
       p_token: directAuthToken || '',
     }),
+
+  updateOwnProfile: (payload: {
+    fullName: string;
+    currentPassword?: string;
+    newPassword?: string;
+  }) =>
+    callMutate<{ user: PublicUserAccount; token?: string }>(
+      'updateOwnProfile',
+      payload as unknown as Record<string, unknown>
+    ),
 
   getBootstrap: () =>
     callRpc<BootstrapResponse & { storageBackend?: 'supabase'; lastSyncedAt?: string }>(
@@ -355,12 +366,46 @@ export const supabaseApi = {
   warehouseDeleteBom: (ruleId: string) =>
     callMutate<{ bomRules: BomRule[] }>('warehouseDeleteBom', { ruleId }),
 
+  warehouseSaveLockType: (payload: {
+    id?: string;
+    name: string;
+    qty: number;
+    minAlert: number;
+    imageData?: string;
+    notes?: string;
+  }) =>
+    callMutate<{ lockTypeItems: LockTypeItem[]; lists: DropdownLists }>(
+      'warehouseSaveLockType',
+      payload as unknown as Record<string, unknown>
+    ),
+
+  warehouseDeleteLockType: (id: string) =>
+    callMutate<{ lockTypeItems: LockTypeItem[]; lists: DropdownLists }>(
+      'warehouseDeleteLockType',
+      { id }
+    ),
+
   warehouseResetDefaults: async () => {
     const boot = await callRpc<BootstrapResponse>('pwa_bootstrap', {
       p_token: directAuthToken || '',
     });
     return { warehouseItems: boot.warehouseItems, bomRules: boot.bomRules };
   },
+
+  addProductionStock: (payload: {
+    itemType: 'باب' | 'جرجوبة' | 'كفرات';
+    measure: string;
+    color: string;
+    model: string;
+    qty: number;
+    sourceOrderNo: string;
+    createdDate: string;
+    notes?: string;
+  }) =>
+    callMutate<{
+      productionStock: ProductionStockItem[];
+      productionStockMovements: ProductionStockMovement[];
+    }>('addProductionStock', payload as unknown as Record<string, unknown>),
 
   useProductionStock: (
     stockId: string,

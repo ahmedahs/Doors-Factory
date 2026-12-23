@@ -11,9 +11,9 @@ import {
   LogOut,
   Users,
   Boxes,
-  Shield,
-  Wifi,
-  WifiOff,
+  Calendar,
+  ChevronDown,
+  UserCircle2,
   ClipboardList,
   FileEdit,
   LayoutGrid,
@@ -33,6 +33,7 @@ import {
   DoorOrder,
   DropdownLists,
   FilterState,
+  LockTypeItem,
   PaymentLog,
   PrintMode,
   ProductionLog,
@@ -70,6 +71,8 @@ const DEFAULT_DROPDOWN_LISTS: DropdownLists = {
 import {
   calculateOrder,
   createEmptyOrder,
+  getOrderProducedTotals,
+  isOrderFullyDelivered,
   isOrderPendingSiraj,
   parseCsvToOrders,
   validateOrderDelivery,
@@ -106,7 +109,9 @@ import {
 import {
   AuthGate,
   ProductionStockModal,
+  UserProfileModal,
   UsersAdminModal,
+  getLocalUserAvatar,
 } from './components/ExtraModals';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
@@ -143,6 +148,7 @@ export default function App() {
   const [warehouseItems, setWarehouseItems] = useState<WarehouseItem[]>([]);
   const [warehouseMovements, setWarehouseMovements] = useState<WarehouseMovement[]>([]);
   const [bomRules, setBomRules] = useState<BomRule[]>([]);
+  const [lockTypeItems, setLockTypeItems] = useState<LockTypeItem[]>([]);
   const [productionStock, setProductionStock] = useState<ProductionStockItem[]>([]);
   const [productionStockMovements, setProductionStockMovements] = useState<ProductionStockMovement[]>([]);
 
@@ -153,6 +159,7 @@ export default function App() {
 
   const [filters, setFilters] = useState<FilterState>({
     searchQuery: '',
+    day: '',
     month: '',
     year: '',
     showDoors: true,
@@ -168,7 +175,13 @@ export default function App() {
   const [showWarehouseModal, setShowWarehouseModal] = useState(false);
   const [showProdStockModal, setShowProdStockModal] = useState(false);
   const [showUsersModal, setShowUsersModal] = useState(false);
-  const { isOnline, storageBackend, probeServer } = useOnlineStatus();
+  const [showProfileModal, setShowProfileModal] = useState(false);
+  const [localAvatar, setLocalAvatar] = useState('');
+  const [showExcelMenu, setShowExcelMenu] = useState(false);
+  const [showUserMenu, setShowUserMenu] = useState(false);
+  const [showDatePopup, setShowDatePopup] = useState(false);
+  const [datePickerMode, setDatePickerMode] = useState<'day' | 'month' | 'year'>('day');
+  const { isOnline, probeServer } = useOnlineStatus();
   const [mobileTab, setMobileTab] = useState<'orders' | 'form' | 'more'>('orders');
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -182,10 +195,35 @@ export default function App() {
   const [printModalOrder, setPrintModalOrder] = useState<DoorOrder | null>(null);
 
   const csvImportRef = useRef<HTMLInputElement>(null);
+  const excelMenuRef = useRef<HTMLDivElement>(null);
+  const userMenuRef = useRef<HTMLDivElement>(null);
+  const datePopupRef = useRef<HTMLDivElement>(null);
   const flushingRef = useRef(false);
   const lastSyncedOrderHashesRef = useRef<Record<string, string>>({});
   const lastServerHashRef = useRef<string>('');
   const lastServerOrderHashesRef = useRef<Record<string, string>>({});
+
+  useEffect(() => {
+    setLocalAvatar(currentUser?.username ? getLocalUserAvatar(currentUser.username) : '');
+  }, [currentUser?.username]);
+
+  useEffect(() => {
+    if (!showExcelMenu && !showUserMenu && !showDatePopup) return;
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (showExcelMenu && excelMenuRef.current && !excelMenuRef.current.contains(target)) {
+        setShowExcelMenu(false);
+      }
+      if (showUserMenu && userMenuRef.current && !userMenuRef.current.contains(target)) {
+        setShowUserMenu(false);
+      }
+      if (showDatePopup && datePopupRef.current && !datePopupRef.current.contains(target)) {
+        setShowDatePopup(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [showExcelMenu, showUserMenu, showDatePopup]);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -230,7 +268,8 @@ export default function App() {
     nextBoms = bomRules,
     nextProdStock = productionStock,
     nextProdMovs = productionStockMovements,
-    userOverride = currentUser
+    userOverride = currentUser,
+    nextLockTypes = lockTypeItems
   ) => {
     if (!userOverride) return;
     await saveCachedSnapshot(userOverride.username, {
@@ -240,6 +279,7 @@ export default function App() {
       warehouseItems: nextWhItems,
       warehouseMovements: nextWhMovs,
       bomRules: nextBoms,
+      lockTypeItems: nextLockTypes,
       productionStock: nextProdStock,
       productionStockMovements: nextProdMovs,
     });
@@ -319,6 +359,7 @@ export default function App() {
     setWarehouseItems(data.warehouseItems);
     setWarehouseMovements(data.warehouseMovements);
     setBomRules(data.bomRules);
+    setLockTypeItems(Array.isArray(data.lockTypeItems) ? data.lockTypeItems : []);
     setProductionStock(data.productionStock);
     setProductionStockMovements(data.productionStockMovements);
     if (!keepSelection) {
@@ -408,6 +449,7 @@ export default function App() {
           warehouseItems: deltaRes.warehouseItems ?? cachedBefore.data.warehouseItems,
           warehouseMovements: deltaRes.warehouseMovements ?? cachedBefore.data.warehouseMovements,
           bomRules: deltaRes.bomRules ?? cachedBefore.data.bomRules,
+          lockTypeItems: deltaRes.lockTypeItems ?? cachedBefore.data.lockTypeItems ?? [],
           productionStock: deltaRes.productionStock ?? cachedBefore.data.productionStock,
           productionStockMovements:
             deltaRes.productionStockMovements ?? cachedBefore.data.productionStockMovements,
@@ -447,6 +489,7 @@ export default function App() {
           setWarehouseItems(cached.data.warehouseItems);
           setWarehouseMovements(cached.data.warehouseMovements);
           setBomRules(cached.data.bomRules);
+          setLockTypeItems(Array.isArray(cached.data.lockTypeItems) ? cached.data.lockTypeItems : []);
           setProductionStock(cached.data.productionStock);
           setProductionStockMovements(cached.data.productionStockMovements);
           lastSyncedOrderHashesRef.current = await buildOrderHashMap(cached.data.orders);
@@ -603,21 +646,40 @@ export default function App() {
     [warehouseItems]
   );
 
-  const { overdueCount, upcomingCount, sirajPendingCount } = useMemo(() => {
+  const { overdueCount, upcomingCount, sirajPendingCount, finishedProdCount } = useMemo(() => {
     let overdue = 0;
     let upcoming = 0;
     let sirajPending = 0;
+    let finishedProd = 0;
     for (const o of orders) {
-      const c = calculateOrder(o);
-      if (c.alertState === 'overdue') overdue++;
-      else if (c.alertState === 'upcoming') upcoming++;
-      if (isOrderPendingSiraj(o)) sirajPending++;
+      const fDel = isOrderFullyDelivered(o);
+      if (fDel) {
+        if (isOrderPendingSiraj(o)) sirajPending++;
+      } else {
+        const c = calculateOrder(o);
+        if (c.alertState === 'overdue') overdue++;
+        else if (c.alertState === 'upcoming') upcoming++;
+      }
+      const p = getOrderProducedTotals(o);
+      const hasReq = (o.doorsCount || 0) + (o.jarjoobaCount || 0) + (o.coversCount || 0) > 0;
+      const allP =
+        hasReq &&
+        p.doors >= (o.doorsCount || 0) &&
+        p.jarjooba >= (o.jarjoobaCount || 0) &&
+        p.covers >= (o.coversCount || 0);
+      if (allP && !fDel) finishedProd++;
     }
-    return { overdueCount: overdue, upcomingCount: upcoming, sirajPendingCount: sirajPending };
+    return {
+      overdueCount: overdue,
+      upcomingCount: upcoming,
+      sirajPendingCount: sirajPending,
+      finishedProdCount: finishedProd,
+    };
   }, [orders]);
 
-  const filteredOrders = useMemo(() => {
+  const ordersMatchingSearchAndDate = useMemo(() => {
     const q = filters.searchQuery.trim().toLowerCase();
+    const dFilter = (filters.day || '').trim();
     const mFilter = filters.month.trim();
     const yFilter = filters.year.trim();
 
@@ -632,23 +694,64 @@ export default function App() {
         if (!matchesText) return false;
       }
 
-      if (mFilter || yFilter) {
-        const normalizedDate = (order.deliveryDate || order.orderDate || '').replace(/\//g, '-');
+      if (dFilter || mFilter || yFilter) {
+        const normalizedDate = (order.deliveryDate || order.orderDate || '').replace(/\//g, '-').slice(0, 10);
         const [yr = '', mo = ''] = normalizedDate.split('-');
-        if (yFilter && yr !== yFilter) return false;
-        if (mFilter && Number(mo) !== Number(mFilter)) return false;
-      }
-
-      if (filters.statusFilter === 'siraj_pending') {
-        if (!isOrderPendingSiraj(order)) return false;
-      } else if (filters.statusFilter !== 'all') {
-        const calc = calculateOrder(order);
-        if (calc.alertState !== filters.statusFilter) return false;
+        if (dFilter) {
+          if (normalizedDate !== dFilter) return false;
+        } else {
+          if (yFilter && yr !== yFilter) return false;
+          if (mFilter && Number(mo) !== Number(mFilter)) return false;
+        }
       }
 
       return true;
     });
-  }, [orders, filters]);
+  }, [orders, filters.searchQuery, filters.day, filters.month, filters.year]);
+
+  const filteredOrders = useMemo(() => {
+    const st = filters.statusFilter;
+    if (st === 'all') return ordersMatchingSearchAndDate;
+
+    return ordersMatchingSearchAndDate.filter((order) => {
+      const p = getOrderProducedTotals(order);
+      const hasP = p.doors > 0 || p.jarjooba > 0 || p.covers > 0;
+      const hasReq =
+        (order.doorsCount || 0) + (order.jarjoobaCount || 0) + (order.coversCount || 0) > 0;
+      const allP =
+        hasReq &&
+        p.doors >= (order.doorsCount || 0) &&
+        p.jarjooba >= (order.jarjoobaCount || 0) &&
+        p.covers >= (order.coversCount || 0);
+      const fDel = isOrderFullyDelivered(order);
+      const hasD =
+        (order.deliveredDoors || 0) +
+          (order.deliveredJarjooba || 0) +
+          (order.deliveredCovers || 0) >
+        0;
+
+      switch (st) {
+        case 'not_started':
+          return !hasP && !fDel;
+        case 'in_progress':
+          return hasP && !allP && !fDel;
+        case 'finished_prod':
+          return allP && !fDel;
+        case 'partial_deliv':
+          return hasD && !fDel;
+        case 'completed':
+          return fDel;
+        case 'siraj_pending':
+          return fDel && isOrderPendingSiraj(order);
+        case 'overdue':
+          return !fDel && calculateOrder(order).alertState === 'overdue';
+        case 'upcoming':
+          return !fDel && calculateOrder(order).alertState === 'upcoming';
+        default:
+          return true;
+      }
+    });
+  }, [ordersMatchingSearchAndDate, filters.statusFilter]);
 
   const validateForm = (): boolean => {
     if (!formOrder.orderNumber.trim()) {
@@ -1273,6 +1376,61 @@ export default function App() {
     }
   };
 
+  const handleSaveLockType = async (payload: {
+    id?: string;
+    name: string;
+    qty: number;
+    minAlert: number;
+    imageData?: string;
+    notes?: string;
+  }): Promise<boolean> => {
+    try {
+      const res = await api.warehouseSaveLockType(payload);
+      setLockTypeItems(res.lockTypeItems);
+      setLists(res.lists);
+      await persistCurrentSnapshotToOffline(
+        orders,
+        res.lists,
+        warehouseItems,
+        warehouseMovements,
+        bomRules,
+        productionStock,
+        productionStockMovements,
+        currentUser,
+        res.lockTypeItems
+      );
+      showToast(`تم حفظ نوع الكيلون: ${payload.name}`);
+      return true;
+    } catch (err) {
+      handleApiError(err);
+      return false;
+    }
+  };
+
+  const handleDeleteLockType = async (id: string): Promise<boolean> => {
+    try {
+      const res = await api.warehouseDeleteLockType(id);
+      setLockTypeItems(res.lockTypeItems);
+      setLists(res.lists);
+      await persistCurrentSnapshotToOffline(
+        orders,
+        res.lists,
+        warehouseItems,
+        warehouseMovements,
+        bomRules,
+        productionStock,
+        productionStockMovements,
+        currentUser,
+        res.lockTypeItems
+      );
+      showToast('تم حذف نوع الكيلون');
+      return true;
+    } catch (err) {
+      handleApiError(err);
+      return false;
+    }
+  };
+
   const handleResetWarehouseDefaults = async () => {
     try {
       const res = await api.warehouseResetDefaults();
@@ -1287,6 +1445,7 @@ export default function App() {
   const handleResetFilters = () => {
     setFilters({
       searchQuery: '',
+      day: '',
       month: '',
       year: '',
       showDoors: true,
@@ -1359,19 +1518,37 @@ export default function App() {
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900 overflow-x-hidden">
       {/* Compact Sticky Top Bar */}
-      <header className="sticky top-0 z-30 bg-white border-b border-slate-200 px-3 sm:px-5 h-12 sm:h-14 flex items-center justify-between gap-2 no-print">
+      <header className="sticky top-0 z-30 bg-white border-b border-slate-200 px-3 sm:px-5 h-14 sm:h-16 flex items-center justify-between gap-2 no-print">
         <div className="flex items-center gap-2 min-w-0">
           <div className="text-sm sm:text-base font-bold tracking-tight text-slate-900 whitespace-nowrap truncate">
             عطاء الوارث
           </div>
-          {currentUser && (
-            <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-slate-100 text-slate-700 border border-slate-200 whitespace-nowrap">
-              <Shield className="w-3 h-3 text-teal-700" />
-              <span>{currentUser.fullName}</span>
-              <span className="text-slate-400">·</span>
-              <span className="text-teal-800">{ROLE_LABELS[currentUser.role]}</span>
-            </span>
-          )}
+          <span
+            title={
+              !isOnline
+                ? 'غير متصل — وضع أوفلاين'
+                : pendingSyncCount > 0
+                ? `متصل — ${pendingSyncCount} عمليات بانتظار المزامنة`
+                : 'متصل ومتزامن'
+            }
+            aria-label={isOnline ? 'متصل' : 'غير متصل'}
+            className="inline-flex items-center gap-1 shrink-0"
+          >
+            <span
+              className={`w-2.5 h-2.5 rounded-full ring-2 ${
+                !isOnline
+                  ? 'bg-slate-400 ring-slate-100'
+                  : pendingSyncCount > 0
+                  ? 'bg-blue-500 ring-blue-100'
+                  : 'bg-emerald-500 ring-emerald-100'
+              }`}
+            />
+            {pendingSyncCount > 0 && (
+              <span className="px-1.5 py-0.2 rounded-md bg-blue-600 text-white text-[10px] font-bold font-mono-tabular">
+                {pendingSyncCount}
+              </span>
+            )}
+          </span>
         </div>
 
         {/* Desktop Nav Links (RBAC-filtered) */}
@@ -1398,15 +1575,6 @@ export default function App() {
               {sirajPendingCount > 0
                 ? `فحص التنبيهات (${sirajPendingCount} للسراج)`
                 : 'فحص التنبيهات'}
-            </button>
-          )}
-          {canLists && (
-            <button
-              type="button"
-              onClick={() => setShowListsModal(true)}
-              className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              تعديل القوائم
             </button>
           )}
           {canStats && (
@@ -1455,44 +1623,23 @@ export default function App() {
           )}
         </nav>
 
-        {/* Right Actions: Online/Offline Badge + Sync Now + PWA Install + Excel + Logout */}
+        {/* Left Actions (in RTL): Sync + PWA Install + Merged Excel Menu + Circular Avatar Badge */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          <div
-            title={
-              storageBackend === 'supabase'
-                ? 'متصل بخادم Supabase السحابي'
-                : 'متصل بالخادم المحلي'
-            }
-            className={`inline-flex items-center gap-1 h-9 px-2 rounded-lg border text-[11px] font-bold whitespace-nowrap ${
-              isOnline
-                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                : 'bg-amber-50 text-amber-800 border-amber-200'
-            }`}
-          >
-            {isOnline ? <Wifi className="w-3.5 h-3.5 shrink-0" /> : <WifiOff className="w-3.5 h-3.5 shrink-0" />}
-            <span className="hidden xs:inline">{isOnline ? 'أونلاين' : 'أوفلاين'}</span>
-            {pendingSyncCount > 0 && (
-              <span className="px-1.5 py-0.2 rounded-md bg-amber-600 text-white text-[10px] font-mono-tabular">
-                {pendingSyncCount}
-              </span>
-            )}
-          </div>
-
           <button
             type="button"
             onClick={() => void handleManualOrAutoSync(false)}
             disabled={isSyncing || isRefreshing}
             title="مزامنة الآن"
-            className="inline-flex items-center gap-1 h-9 px-2.5 text-xs font-bold text-slate-700 bg-slate-100 border border-slate-200 rounded-lg hover:bg-slate-200 transition-colors cursor-pointer"
+            aria-label="مزامنة الآن"
+            className="inline-flex items-center justify-center w-9 h-9 text-slate-700 bg-slate-100 border border-slate-200 rounded-lg hover:bg-slate-200 transition-colors cursor-pointer"
           >
             {isSyncing || isRefreshing ? (
-              <RefreshCw className="w-3.5 h-3.5 animate-spin text-teal-700" />
+              <RefreshCw className="w-4 h-4 animate-spin text-teal-700" />
             ) : pendingSyncCount > 0 ? (
-              <CloudUpload className="w-3.5 h-3.5 text-amber-700" />
+              <CloudUpload className="w-4 h-4 text-blue-600" />
             ) : (
-              <RefreshCw className="w-3.5 h-3.5" />
+              <RefreshCw className="w-4 h-4" />
             )}
-            <span className="hidden sm:inline">مزامنة الآن</span>
           </button>
 
           <div>
@@ -1500,25 +1647,113 @@ export default function App() {
           </div>
 
           {canExportExcel && (
-            <button
-              type="button"
-              onClick={handleExportExcel}
-              className="hidden md:inline-flex items-center gap-1.5 h-9 px-3 text-xs font-semibold text-white bg-teal-700 rounded-lg hover:bg-teal-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <FileDown className="w-3.5 h-3.5" />
-              <span>تصدير Excel</span>
-            </button>
+            <div ref={excelMenuRef} className="relative hidden sm:block">
+              <input
+                ref={csvImportRef}
+                type="file"
+                accept=".xlsx,.xls,.csv"
+                onChange={handleImportExcel}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => setShowExcelMenu((v) => !v)}
+                className="inline-flex items-center gap-1 h-9 px-3 text-xs font-bold text-white bg-teal-700 rounded-lg hover:bg-teal-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <FileDown className="w-3.5 h-3.5" />
+                <span>Excel</span>
+                <ChevronDown className="w-3.5 h-3.5 opacity-80" />
+              </button>
+              {showExcelMenu && (
+                <div className="absolute left-0 mt-1.5 w-44 bg-white border border-slate-200 rounded-xl shadow-lg py-1 z-50">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowExcelMenu(false);
+                      void handleExportExcel();
+                    }}
+                    className="w-full px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                  >
+                    <FileDown className="w-3.5 h-3.5 text-teal-700" />
+                    <span>تصدير Excel</span>
+                  </button>
+                  {canOrdersEdit && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowExcelMenu(false);
+                        csvImportRef.current?.click();
+                      }}
+                      className="w-full px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                    >
+                      <FileUp className="w-3.5 h-3.5 text-slate-500" />
+                      <span>استيراد Excel</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
           )}
 
-          <button
-            type="button"
-            onClick={() => void handleLogout()}
-            title="تسجيل الخروج"
-            className="inline-flex items-center gap-1 h-9 px-2.5 text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg hover:bg-rose-100 transition-colors cursor-pointer"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">خروج</span>
-          </button>
+          {currentUser && (
+            <div ref={userMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setShowUserMenu((v) => !v)}
+                title={`${currentUser.fullName} · ${ROLE_LABELS[currentUser.role]}`}
+                className="flex flex-col items-center justify-center px-1.5 py-0.5 rounded-xl hover:bg-slate-100 transition-colors cursor-pointer min-w-[54px]"
+              >
+                <div className="w-8 h-8 rounded-full overflow-hidden bg-teal-700 text-white flex items-center justify-center text-xs font-bold border-2 border-teal-100 shrink-0">
+                  {localAvatar ? (
+                    <img
+                      src={localAvatar}
+                      alt={currentUser.fullName}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    (currentUser.fullName || currentUser.username || 'م').trim().slice(0, 1).toUpperCase()
+                  )}
+                </div>
+                <span className="text-[10px] font-bold text-slate-700 leading-tight max-w-[72px] truncate mt-0.5">
+                  {currentUser.fullName || currentUser.username}
+                </span>
+              </button>
+              {showUserMenu && (
+                <div className="absolute left-0 mt-1.5 w-48 bg-white border border-slate-200 rounded-xl shadow-lg py-1 z-50">
+                  <div className="px-3 py-2 border-b border-slate-100">
+                    <div className="text-xs font-bold text-slate-900 truncate">
+                      {currentUser.fullName}
+                    </div>
+                    <div className="text-[10.5px] text-slate-500 font-semibold">
+                      {ROLE_LABELS[currentUser.role]} · @{currentUser.username}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowUserMenu(false);
+                      setShowProfileModal(true);
+                    }}
+                    className="w-full px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                  >
+                    <UserCircle2 className="w-3.5 h-3.5 text-teal-700" />
+                    <span>حسابي والصورة</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowUserMenu(false);
+                      void handleLogout();
+                    }}
+                    className="w-full px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 flex items-center gap-2 cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>تسجيل الخروج</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </header>
 
@@ -1542,28 +1777,134 @@ export default function App() {
                 />
               </div>
 
-              <select
-                value={filters.month}
-                onChange={(e) => setFilters({ ...filters, month: e.target.value })}
-                aria-label="تصفية حسب الشهر"
-                className="h-9 px-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-700 focus:bg-white focus:outline-none focus:border-teal-600"
-              >
-                <option value="">الشهر: الكل</option>
-                {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
-                  <option key={m} value={String(m)}>
-                    شهر {m}
-                  </option>
-                ))}
-              </select>
+              <div ref={datePopupRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setShowDatePopup((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 h-9 px-3 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                    filters.day || filters.month || filters.year
+                      ? 'bg-teal-50 text-teal-900 border-teal-300'
+                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-white'
+                  }`}
+                >
+                  <Calendar className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+                  <span className="font-mono-tabular">
+                    {filters.day
+                      ? filters.day
+                      : filters.month && filters.year
+                      ? `${filters.year}-${String(filters.month).padStart(2, '0')}`
+                      : filters.month
+                      ? `شهر ${filters.month}`
+                      : filters.year
+                      ? `سنة ${filters.year}`
+                      : 'التاريخ'}
+                  </span>
+                  <ChevronDown className="w-3.5 h-3.5 opacity-60" />
+                </button>
+                {showDatePopup && (
+                  <div className="absolute right-0 mt-1.5 w-64 bg-white border border-slate-200 rounded-xl shadow-xl p-3 z-40 space-y-2.5">
+                    <div className="grid grid-cols-3 gap-1 bg-slate-100 p-0.5 rounded-lg text-[11px] font-bold">
+                      {(
+                        [
+                          { id: 'day', label: 'يوم' },
+                          { id: 'month', label: 'شهر' },
+                          { id: 'year', label: 'سنة' },
+                        ] as const
+                      ).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => setDatePickerMode(m.id)}
+                          className={`py-1 rounded-md cursor-pointer transition-colors ${
+                            datePickerMode === m.id
+                              ? 'bg-white text-teal-800 shadow-xs'
+                              : 'text-slate-600'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
 
-              <input
-                type="text"
-                value={filters.year}
-                onChange={(e) => setFilters({ ...filters, year: e.target.value })}
-                placeholder="السنة"
-                aria-label="تصفية حسب السنة"
-                className="h-9 w-16 sm:w-24 px-2 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-teal-600"
-              />
+                    {datePickerMode === 'day' && (
+                      <input
+                        type="date"
+                        value={filters.day || ''}
+                        onChange={(e) => {
+                          setFilters({
+                            ...filters,
+                            day: e.target.value,
+                            month: '',
+                            year: '',
+                          });
+                          setShowDatePopup(false);
+                        }}
+                        className="w-full h-9 px-2.5 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600"
+                      />
+                    )}
+
+                    {datePickerMode === 'month' && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <select
+                          value={filters.month}
+                          onChange={(e) =>
+                            setFilters({ ...filters, day: '', month: e.target.value })
+                          }
+                          className="h-9 px-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600"
+                        >
+                          <option value="">كل الأشهر</option>
+                          {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
+                            <option key={m} value={String(m)}>
+                              شهر {m}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          value={filters.year}
+                          onChange={(e) =>
+                            setFilters({ ...filters, day: '', year: e.target.value })
+                          }
+                          placeholder={String(new Date().getFullYear())}
+                          className="h-9 px-2 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600"
+                        />
+                      </div>
+                    )}
+
+                    {datePickerMode === 'year' && (
+                      <input
+                        type="number"
+                        value={filters.year}
+                        onChange={(e) =>
+                          setFilters({ ...filters, day: '', month: '', year: e.target.value })
+                        }
+                        placeholder={String(new Date().getFullYear())}
+                        className="w-full h-9 px-2.5 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600"
+                      />
+                    )}
+
+                    <div className="flex items-center justify-between pt-1 border-t border-slate-100">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFilters({ ...filters, day: '', month: '', year: '' });
+                          setShowDatePopup(false);
+                        }}
+                        className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
+                      >
+                        مسح التاريخ
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowDatePopup(false)}
+                        className="px-3 py-1 text-[11px] font-bold text-white bg-teal-700 rounded-lg cursor-pointer"
+                      >
+                        تم
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
 
               <button
                 type="button"
@@ -1588,25 +1929,6 @@ export default function App() {
 
             {/* Secondary Utilities (desktop + mobile print) */}
             <div className="hidden sm:flex flex-wrap items-center gap-2">
-              {canExportExcel && canOrdersEdit && (
-                <>
-                  <input
-                    ref={csvImportRef}
-                    type="file"
-                    accept=".xlsx,.xls,.csv"
-                    onChange={handleImportExcel}
-                    className="hidden"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => csvImportRef.current?.click()}
-                    className="inline-flex items-center gap-1.5 h-9 px-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    <FileUp className="w-3.5 h-3.5 text-slate-500" />
-                    <span>استيراد Excel</span>
-                  </button>
-                </>
-              )}
 
               {canPrintClient && (
                 <button
@@ -1671,6 +1993,7 @@ export default function App() {
                 )}
                 <OrdersTable
                   orders={filteredOrders}
+                  allOrders={ordersMatchingSearchAndDate}
                   selectedOrderId={selectedOrderId}
                   filters={filters}
                   onSelectOrder={handleSelectOrder}
@@ -1696,6 +2019,7 @@ export default function App() {
                   overdueCount={overdueCount}
                   upcomingCount={upcomingCount}
                   sirajPendingCount={sirajPendingCount}
+                  finishedProdCount={finishedProdCount}
                   onOpenAlerts={() => canAlerts && setShowAlertsModal(true)}
                   canDelivery={canDelivery}
                   canPayments={canPayments}
@@ -1739,6 +2063,7 @@ export default function App() {
                   lists={lists}
                   warehouseItems={warehouseItems}
                   bomRules={bomRules}
+                  lockTypeItems={lockTypeItems}
                   canEdit={canOrdersEdit}
                   canDelete={canOrdersDelete}
                   canFinance={canFinance}
@@ -1761,13 +2086,43 @@ export default function App() {
               <div className="lg:hidden space-y-3">
                 {currentUser && (
                   <div className="bg-white border border-slate-200 rounded-xl p-3.5 flex items-center justify-between gap-2">
-                    <div>
-                      <div className="text-sm font-bold text-slate-900">{currentUser.fullName}</div>
-                      <div className="text-xs text-teal-800 font-semibold">
-                        {ROLE_LABELS[currentUser.role]} · @{currentUser.username}
+                    <button
+                      type="button"
+                      onClick={() => setShowProfileModal(true)}
+                      className="flex items-center gap-3 text-right min-w-0 cursor-pointer"
+                    >
+                      <div className="w-11 h-11 rounded-full overflow-hidden bg-teal-700 text-white flex items-center justify-center text-base font-bold border-2 border-teal-100 shrink-0">
+                        {localAvatar ? (
+                          <img
+                            src={localAvatar}
+                            alt={currentUser.fullName}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          (currentUser.fullName || currentUser.username || 'م').trim().slice(0, 1).toUpperCase()
+                        )}
                       </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold text-slate-900 truncate">
+                          {currentUser.fullName}
+                        </div>
+                        <div className="text-xs text-teal-800 font-semibold truncate">
+                          {ROLE_LABELS[currentUser.role]} · @{currentUser.username}
+                        </div>
+                        <div className="text-[10.5px] text-slate-400">اضغط لتعديل الاسم أو الصورة</div>
+                      </div>
+                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <PWAInstallButton compact />
+                      <button
+                        type="button"
+                        onClick={() => void handleLogout()}
+                        title="تسجيل الخروج"
+                        className="p-2 text-rose-700 bg-rose-50 border border-rose-200 rounded-lg cursor-pointer"
+                      >
+                        <LogOut className="w-4 h-4" />
+                      </button>
                     </div>
-                    <PWAInstallButton compact />
                   </div>
                 )}
 
@@ -1824,16 +2179,6 @@ export default function App() {
                       </span>
                     </button>
                   )}
-                  {canLists && (
-                    <button
-                      type="button"
-                      onClick={() => setShowListsModal(true)}
-                      className="h-14 px-3 rounded-xl bg-white border border-slate-200 text-right flex flex-col justify-center cursor-pointer"
-                    >
-                      <span className="text-xs font-bold text-slate-900">تعديل القوائم</span>
-                      <span className="text-[11px] text-slate-500">القياسات والألوان والموديلات</span>
-                    </button>
-                  )}
                   {canUsersAdmin && (
                     <button
                       type="button"
@@ -1888,12 +2233,31 @@ export default function App() {
           <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 text-center max-w-lg mx-auto mt-3 space-y-4">
             {currentUser && (
               <div className="pb-3 border-b border-slate-100 flex items-center justify-between gap-2 text-right">
-                <div>
-                  <div className="text-sm font-bold text-slate-900">{currentUser.fullName}</div>
-                  <div className="text-xs text-teal-800 font-semibold">
-                    {ROLE_LABELS[currentUser.role]} · @{currentUser.username}
+                <button
+                  type="button"
+                  onClick={() => setShowProfileModal(true)}
+                  className="flex items-center gap-3 text-right min-w-0 cursor-pointer"
+                >
+                  <div className="w-10 h-10 rounded-full overflow-hidden bg-teal-700 text-white flex items-center justify-center text-sm font-bold border-2 border-teal-100 shrink-0">
+                    {localAvatar ? (
+                      <img
+                        src={localAvatar}
+                        alt={currentUser.fullName}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      (currentUser.fullName || currentUser.username || 'م').trim().slice(0, 1).toUpperCase()
+                    )}
                   </div>
-                </div>
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold text-slate-900 truncate">
+                      {currentUser.fullName}
+                    </div>
+                    <div className="text-xs text-teal-800 font-semibold truncate">
+                      {ROLE_LABELS[currentUser.role]} · @{currentUser.username}
+                    </div>
+                  </div>
+                </button>
                 <PWAInstallButton compact />
               </div>
             )}
@@ -2068,6 +2432,9 @@ export default function App() {
           items={warehouseItems}
           movements={warehouseMovements}
           bomRules={bomRules}
+          lockTypeItems={lockTypeItems}
+          onSaveLockType={handleSaveLockType}
+          onDeleteLockType={handleDeleteLockType}
           onAddIncoming={handleAddWarehouseIncoming}
           onAddConsumed={handleAddWarehouseConsumed}
           onDeleteItem={handleDeleteWarehouseItem}
@@ -2083,6 +2450,12 @@ export default function App() {
         <ProductionStockModal
           items={productionStock}
           movements={productionStockMovements}
+          onAddStock={async (payload) => {
+            const res = await api.addProductionStock(payload);
+            setProductionStock(res.productionStock);
+            setProductionStockMovements(res.productionStockMovements);
+            showToast('تم إدخال المخزون بنجاح');
+          }}
           onUseStock={async (stockId, qty, targetOrderNo, notes) => {
             const res = await api.useProductionStock(stockId, { qty, targetOrderNo, notes });
             setProductionStock(res.productionStock);
@@ -2102,6 +2475,18 @@ export default function App() {
             showToast('تم مسح الصنف من الإنتاج المخزني');
           }}
           onClose={() => setShowProdStockModal(false)}
+        />
+      )}
+      {showProfileModal && currentUser && (
+        <UserProfileModal
+          user={currentUser}
+          onUpdated={(updatedUser, token) => {
+            if (token) saveStoredAuthSession(token, updatedUser);
+            setCurrentUser(updatedUser);
+            showToast('تم تحديث بيانات الحساب بنجاح');
+          }}
+          onAvatarChanged={(dataUrl) => setLocalAvatar(dataUrl)}
+          onClose={() => setShowProfileModal(false)}
         />
       )}
       {showUsersModal && canUsersAdmin && currentUser && (

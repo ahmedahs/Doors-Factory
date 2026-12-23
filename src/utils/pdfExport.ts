@@ -284,22 +284,19 @@ export async function generateOrderPdfBlob(
     const finCards: [string, string, string][] = [
       ['المبلغ الكلي ($)', `$${formatUsd(calc.totalUsd)}`, '#0F172A'],
       ['إجمالي المدفوع / العربون ($)', `$${formatUsd(calc.depositUsd)}`, '#047857'],
-      ['المتبقي بالدولار ($)', `$${formatUsd(calc.remainingUsd)}`, '#BE123C'],
-      ['المتبقي بالدينار (د.ع)', `${formatIqd(calc.remainingIqd)} د.ع`, '#BE123C'],
+      ['المتبقي ($)', `$${formatUsd(calc.remainingUsd)}`, '#BE123C'],
     ];
-    const fw = infoBoxW / 2;
+    const fw = infoBoxW / 3;
     finCards.forEach(([lbl, val, color], idx) => {
-      const col = idx % 2;
-      const row = Math.floor(idx / 2);
-      const fx = W - M - col * fw - 22;
-      const fy = y + 48 + row * 96;
+      const fx = W - M - idx * fw - 22;
+      const fy = y + 86;
       ctx.textAlign = 'right';
       ctx.fillStyle = '#475569';
       ctx.font = `600 18px ${FONT}`;
       ctx.fillText(lbl, fx, fy);
       ctx.fillStyle = color;
-      ctx.font = `700 30px ${FONT}`;
-      ctx.fillText(val, fx, fy + 40);
+      ctx.font = `700 32px ${FONT}`;
+      ctx.fillText(val, fx, fy + 46);
     });
     ctx.textAlign = 'right';
     ctx.fillStyle = '#475569';
@@ -376,8 +373,8 @@ export async function generateOrderPdfBlob(
       const amtStr =
         pl.currency === 'USD'
           ? `$${formatUsd(pl.amount)}`
-          : `${formatIqd(pl.amount)} د.ع ($${formatUsd(pl.amountUsd)})`;
-      ctx.fillText(amtStr, W - M - 190, y + 27);
+          : `${formatIqd(pl.amount)} د.ع (صرف: ${formatIqd(pl.exchangeRate)}) → $${formatUsd(pl.amountUsd)}`;
+      ctx.fillText(amtStr, W - M - 170, y + 27);
       ctx.fillStyle = '#475569';
       ctx.font = `500 17px ${FONT}`;
       ctx.fillText((pl.notes || '—').slice(0, 42), W - M - 520, y + 27);

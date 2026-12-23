@@ -28,12 +28,13 @@ import webbrowser
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Optional
-from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QRect, Qt, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPixmap
+from PyQt6.QtCore import QBuffer, QByteArray, QDate, QEvent, QIODevice, QPoint, QRect, QRectF, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QImage, QPainter, QPalette, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
     QApplication,
+    QCalendarWidget,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -57,12 +58,15 @@ from PyQt6.QtWidgets import (
     QSplitter,
     QStyle,
     QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
     QTextEdit,
+    QToolTip,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 try:
@@ -621,9 +625,65 @@ class LegacyDoorsDB:
     """متوافق 100% مع بنية قاعدة بيانات doors.db الخاصة بالبرنامج الأصلي"""
 
     def __init__(self, db_path: Path = DB_FILE) -> None:
-        self.conn = sqlite3.connect(str(db_path))
+        self.db_path = Path(db_path)
+        self.conn = sqlite3.connect(str(self.db_path))
         self.cur = self.conn.cursor()
         self._init_schema()
+
+    def backup_to(self, target_path: Path) -> int:
+        """Create a consistent atomic SQLite backup using sqlite3 backup API."""
+        tgt = Path(target_path)
+        tgt.parent.mkdir(parents=True, exist_ok=True)
+        self.conn.commit()
+        dest_conn = sqlite3.connect(str(tgt))
+        try:
+            self.conn.backup(dest_conn)
+            dest_conn.commit()
+        finally:
+            dest_conn.close()
+        return int(tgt.stat().st_size)
+
+    def restore_from(self, source_path: Path) -> tuple[bool, str]:
+        """Validate a SQLite backup, save an automatic safety copy, and restore cleanly."""
+        src = Path(source_path)
+        if not src.exists() or not src.is_file():
+            return False, "ملف النسخة الاحتياطية غير موجود."
+        try:
+            test_conn = sqlite3.connect(str(src))
+            try:
+                chk = test_conn.execute("PRAGMA integrity_check").fetchone()
+                if not chk or str(chk[0]).lower() != "ok":
+                    return False, "ملف النسخة الاحتياطية تالف أو غير صالح."
+                has_orders = test_conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='orders'"
+                ).fetchone()
+                if not has_orders:
+                    return False, "هذا الملف لا يحتوي على جداول برنامج الأبواب (جدول الطلبات غير موجود)."
+            finally:
+                test_conn.close()
+        except Exception as e:
+            return False, f"تعذّر قراءة ملف النسخة الاحتياطية: {e}"
+
+        ts_tag = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        safety_bak = self.db_path.parent / f"{self.db_path.stem}_before_restore_{ts_tag}.db"
+        try:
+            self.backup_to(safety_bak)
+        except Exception:
+            pass
+
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        shutil.copy2(str(src), str(self.db_path))
+        self.conn = sqlite3.connect(str(self.db_path))
+        self.cur = self.conn.cursor()
+        self._init_schema()
+        # Reset sync hash caches so next sync reconciles safely with server/mobile
+        self.set_setting("cloud_sync_pushed_hashes", "")
+        self.set_setting("cloud_sync_last_hash", "")
+        self.set_setting("cloud_sync_remote_ts", "")
+        return True, f"تمت استعادة النسخة الاحتياطية بنجاح.\n(حُفظت نسخة أمان سابقة باسم: {safety_bak.name})"
 
     def _init_schema(self) -> None:
         self.cur.execute(
@@ -901,6 +961,17 @@ class LegacyDoorsDB:
                     "VALUES (?,?,?,?,?,?)",
                     (ttype, cmode, mlen, vqty, suid, ""),
                 )
+        self.cur.execute(
+            "CREATE TABLE IF NOT EXISTS lock_types ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "name TEXT UNIQUE NOT NULL,"
+            "qty REAL DEFAULT 0,"
+            "min_alert REAL DEFAULT 0,"
+            "image_path TEXT DEFAULT '',"
+            "notes TEXT DEFAULT '',"
+            "sync_uid TEXT DEFAULT '',"
+            "updated_at TEXT DEFAULT '')"
+        )
         self.conn.commit()
         self._migrate_edge_links_to_veneers()
 
@@ -917,6 +988,27 @@ class LegacyDoorsDB:
                 for v in vals:
                     self.cur.execute("INSERT INTO dropdown_options (cat,val) VALUES (?,?)", (cat, v))
         self.conn.commit()
+
+        # Seed lock_types catalog from existing dropdown_options['lock_type'] if empty
+        self.cur.execute("SELECT COUNT(*) FROM lock_types")
+        if (self.cur.fetchone() or [0])[0] == 0:
+            existing_locks = [
+                str(r[0] or "").strip()
+                for r in self.cur.execute("SELECT val FROM dropdown_options WHERE cat='lock_type' ORDER BY id ASC").fetchall()
+                if str(r[0] or "").strip()
+            ]
+            if not existing_locks:
+                existing_locks = ["كيلون نوع 1", "كيلون نوع 2", "كيلون تركي", "بدون"]
+            if "بدون" not in existing_locks:
+                existing_locks.append("بدون")
+            for lname in existing_locks:
+                suid = f"lock-{secrets.token_hex(4)}"
+                self.cur.execute(
+                    "INSERT OR IGNORE INTO lock_types (name, qty, min_alert, image_path, notes, sync_uid, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (lname, 0.0, 0.0, "", "", suid, ""),
+                )
+            self.conn.commit()
 
     def get_setting(self, k: str, default: str = "") -> str:
         try:
@@ -1081,6 +1173,55 @@ class LegacyDoorsDB:
         )
         return self.cur.fetchall()
 
+    def get_production_stock_full(self):
+        self.cur.execute(
+            "SELECT id, item_type, measure, color, model, qty, source_order_no, created_date, COALESCE(notes,'') "
+            "FROM production_stock WHERE qty>0 ORDER BY created_date DESC, item_type, measure, color, model"
+        )
+        return self.cur.fetchall()
+
+    def add_manual_production_stock(
+        self,
+        item_type: str,
+        measure: str,
+        color: str,
+        model: str,
+        qty: int,
+        source_label: str = "إدخال يدوي",
+        created_date: str = "",
+        notes: str = "",
+    ) -> int:
+        q_i = max(0, _to_int(qty))
+        if q_i <= 0:
+            return 0
+        now_ts = now_iso_utc()
+        dt_s = str(created_date or date.today()).strip() or str(date.today())
+        suid = f"ps-m-{int(time.time() * 1000)}-{q_i}"
+        self.cur.execute(
+            "INSERT INTO production_stock (item_type, measure, color, model, qty, source_order_no, created_date, notes, sync_uid, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                str(item_type or "باب").strip(),
+                str(measure or "").strip(),
+                str(color or "").strip(),
+                str(model or "").strip(),
+                q_i,
+                str(source_label or "إدخال يدوي").strip(),
+                dt_s,
+                str(notes or "").strip(),
+                suid,
+                now_ts,
+            ),
+        )
+        sid = int(self.cur.lastrowid or 0)
+        self.cur.execute(
+            "INSERT INTO production_stock_movements (stock_id, move_type, qty, move_date, ref_order_no, notes, sync_uid) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (sid, "إدخال يدوي", q_i, dt_s, str(source_label or "إدخال يدوي").strip(), str(notes or "").strip(), f"psm-m-{int(time.time() * 1000)}"),
+        )
+        self.conn.commit()
+        return sid
+
     def use_production_stock(self, stock_id: int, qty: int, target_order_no: str):
         self.cur.execute("SELECT qty FROM production_stock WHERE id=?", (stock_id,))
         r = self.cur.fetchone()
@@ -1156,6 +1297,7 @@ class LegacyDoorsDB:
             "cncModels": {},
             "bomRules": {},
             "trimBomRules": {},
+            "lockTypeItems": {},
             "productionStock": {},
             "users": {},
             "subLogs": {},
@@ -1327,6 +1469,50 @@ class LegacyDoorsDB:
     def reset_user_usage(self, user_id: int) -> None:
         self.cur.execute("UPDATE users SET usage_count=0, updated_at=? WHERE id=?", (now_iso_utc(), user_id))
         self.conn.commit()
+
+    def reset_user_password(self, user_id: int, new_password: str) -> tuple[bool, str]:
+        if not new_password or len(new_password) < 4:
+            return False, "كلمة المرور الجديدة يجب أن تكون 4 أحرف على الأقل."
+        row = self.cur.execute("SELECT id FROM users WHERE id=?", (user_id,)).fetchone()
+        if not row:
+            return False, "الحساب غير موجود."
+        ph, ps = hash_password_pbkdf2(new_password)
+        self.cur.execute("UPDATE users SET password_hash=?, password_salt=?, updated_at=? WHERE id=?", (ph, ps, now_iso_utc(), user_id))
+        self.conn.commit()
+        return True, "تم إعادة تعيين كلمة المرور بنجاح."
+
+    def update_own_profile(
+        self,
+        user_id: int,
+        full_name: str,
+        current_password: str = "",
+        new_password: str = "",
+    ) -> tuple[bool, str]:
+        row = self.cur.execute(
+            "SELECT username, password_hash, password_salt FROM users WHERE id=?", (user_id,)
+        ).fetchone()
+        if not row:
+            return False, "الحساب غير موجود."
+        uname, stored_h, stored_s = row
+        clean_name = str(full_name or "").strip() or str(uname or "")
+        now_ts = now_iso_utc()
+        if new_password:
+            if not verify_password_pbkdf2(current_password, str(stored_h), str(stored_s)):
+                return False, "كلمة المرور الحالية غير صحيحة."
+            if len(new_password) < 4:
+                return False, "كلمة المرور الجديدة يجب أن تكون 4 أحرف على الأقل."
+            ph, ps = hash_password_pbkdf2(new_password)
+            self.cur.execute(
+                "UPDATE users SET full_name=?, password_hash=?, password_salt=?, updated_at=? WHERE id=?",
+                (clean_name, ph, ps, now_ts, user_id),
+            )
+        else:
+            self.cur.execute(
+                "UPDATE users SET full_name=?, updated_at=? WHERE id=?",
+                (clean_name, now_ts, user_id),
+            )
+        self.conn.commit()
+        return True, "تم حفظ بيانات حسابك بنجاح."
 
     def authenticate_user(self, username: str, password: str) -> tuple[Optional[dict], str]:
         uname = str(username or "").strip()
@@ -1781,6 +1967,124 @@ class LegacyDoorsDB:
             return
         self.record_tombstone("cncModels", nm, now_iso_utc())
         self.cur.execute("DELETE FROM cnc_models WHERE name=?", (nm,))
+        self.conn.commit()
+
+    # ---------------- Lock Types Catalog (Warehouse Tab 8) ----------------
+    def _sync_lock_dropdown_from_catalog(self) -> None:
+        names = [
+            str(r[0] or "").strip()
+            for r in self.cur.execute("SELECT name FROM lock_types ORDER BY id ASC").fetchall()
+            if str(r[0] or "").strip()
+        ]
+        if "بدون" not in names:
+            names.append("بدون")
+        self.cur.execute("DELETE FROM dropdown_options WHERE cat='lock_type'")
+        for nm in names:
+            self.cur.execute("INSERT INTO dropdown_options (cat, val) VALUES ('lock_type', ?)", (nm,))
+        self.set_setting("lists_updated_at", now_iso_utc())
+
+    def get_lock_types(self) -> list[tuple]:
+        return self.cur.execute(
+            "SELECT id, name, COALESCE(qty,0), COALESCE(min_alert,0), COALESCE(image_path,''), "
+            "COALESCE(notes,''), COALESCE(sync_uid,''), COALESCE(updated_at,'') "
+            "FROM lock_types ORDER BY CASE WHEN name='بدون' THEN 1 ELSE 0 END, id ASC"
+        ).fetchall()
+
+    def find_lock_type_by_name(self, name: str) -> Optional[tuple]:
+        nm = str(name or "").strip()
+        if not nm:
+            return None
+        return self.cur.execute(
+            "SELECT id, name, COALESCE(qty,0), COALESCE(min_alert,0), COALESCE(image_path,''), "
+            "COALESCE(notes,''), COALESCE(sync_uid,''), COALESCE(updated_at,'') "
+            "FROM lock_types WHERE LOWER(TRIM(name))=LOWER(TRIM(?)) LIMIT 1",
+            (nm,),
+        ).fetchone()
+
+    def save_lock_type(
+        self,
+        name: str,
+        qty: float = 0.0,
+        min_alert: float = 0.0,
+        image_path: str = "",
+        notes: str = "",
+        lock_id: Optional[int] = None,
+    ) -> str:
+        nm = str(name or "").strip()
+        if not nm:
+            raise ValueError("يرجى إدخال اسم نوع الكيلون.")
+        now_ts = now_iso_utc()
+        q_val = max(0.0, _to_float(qty))
+        m_val = max(0.0, _to_float(min_alert))
+        img_val = str(image_path or "").strip()
+        nt_val = str(notes or "").strip()
+
+        if lock_id is not None:
+            row = self.cur.execute(
+                "SELECT id, name, COALESCE(sync_uid,''), COALESCE(image_path,'') FROM lock_types WHERE id=?",
+                (int(lock_id),),
+            ).fetchone()
+            if row:
+                old_name = str(row[1] or "").strip()
+                suid = str(row[2] or "").strip() or f"lock-{secrets.token_hex(4)}"
+                final_img = img_val if img_val != "__KEEP__" else str(row[3] or "")
+                conflict = self.cur.execute(
+                    "SELECT id FROM lock_types WHERE LOWER(TRIM(name))=LOWER(TRIM(?)) AND id!=?",
+                    (nm, int(lock_id)),
+                ).fetchone()
+                if conflict:
+                    raise ValueError(f"يوجد كيلون آخر بنفس الاسم: {nm}")
+                self.clear_tombstone("lockTypeItems", suid)
+                self.cur.execute(
+                    "UPDATE lock_types SET name=?, qty=?, min_alert=?, image_path=?, notes=?, sync_uid=?, updated_at=? WHERE id=?",
+                    (nm, q_val, m_val, final_img, nt_val, suid, now_ts, int(lock_id)),
+                )
+                if old_name and old_name != nm:
+                    self.cur.execute("UPDATE orders SET lock_type=? WHERE lock_type=?", (nm, old_name))
+                self._sync_lock_dropdown_from_catalog()
+                self.conn.commit()
+                return suid
+
+        ex = self.cur.execute(
+            "SELECT id, COALESCE(sync_uid,''), COALESCE(image_path,'') FROM lock_types WHERE LOWER(TRIM(name))=LOWER(TRIM(?))",
+            (nm,),
+        ).fetchone()
+        if ex:
+            suid = str(ex[1] or "").strip() or f"lock-{secrets.token_hex(4)}"
+            final_img = img_val if img_val not in ("", "__KEEP__") else str(ex[2] or "")
+            self.clear_tombstone("lockTypeItems", suid)
+            self.cur.execute(
+                "UPDATE lock_types SET name=?, qty=?, min_alert=?, image_path=?, notes=?, sync_uid=?, updated_at=? WHERE id=?",
+                (nm, q_val, m_val, final_img, nt_val, suid, now_ts, int(ex[0])),
+            )
+            self._sync_lock_dropdown_from_catalog()
+            self.conn.commit()
+            return suid
+
+        suid = f"lock-{secrets.token_hex(4)}"
+        final_img = "" if img_val == "__KEEP__" else img_val
+        self.clear_tombstone("lockTypeItems", suid)
+        self.cur.execute(
+            "INSERT INTO lock_types (name, qty, min_alert, image_path, notes, sync_uid, updated_at) VALUES (?,?,?,?,?,?,?)",
+            (nm, q_val, m_val, final_img, nt_val, suid, now_ts),
+        )
+        self._sync_lock_dropdown_from_catalog()
+        self.conn.commit()
+        return suid
+
+    def delete_lock_type(self, lock_id: int) -> None:
+        row = self.cur.execute(
+            "SELECT id, name, COALESCE(sync_uid,'') FROM lock_types WHERE id=?",
+            (int(lock_id),),
+        ).fetchone()
+        if not row:
+            return
+        if str(row[1] or "").strip() == "بدون":
+            raise ValueError("لا يمكن حذف خيار «بدون».")
+        suid = str(row[2] or "").strip() or f"lock-row-{row[0]}"
+        self.record_tombstone("lockTypeItems", suid, now_iso_utc())
+        self.cur.execute("DELETE FROM lock_types WHERE id=?", (int(row[0]),))
+        self._sync_lock_dropdown_from_catalog()
         self.conn.commit()
 
     def find_ready_face_item(self, model: str, bracket: str) -> Optional[tuple[str, str, str]]:
@@ -2718,17 +3022,87 @@ QMenu::item:selected {
 QTableWidget {
     background-color: #FFFFFF;
     border: 1px solid #E2E8F0;
-    border-radius: 6px;
+    border-radius: 8px;
     gridline-color: #F1F5F9;
     selection-background-color: #CCFBF1;
     selection-color: #0F172A;
     font-size: 15px;
     font-weight: 600;
+    outline: 0;
+}
+
+QTableWidget::item {
+    border: none;
+    outline: none;
 }
 
 QTableWidget::item:selected {
     background-color: #CCFBF1;
     color: #0F172A;
+    border: none;
+    outline: none;
+}
+
+QTableWidget::item:focus {
+    border: none;
+    outline: none;
+}
+
+QFrame#KpiCard {
+    background-color: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 12px;
+}
+
+QFrame#KpiCard:hover {
+    border: 1px solid #0F766E;
+    background-color: #F8FAFC;
+}
+
+QToolTip {
+    background-color: #0F172A;
+    color: #FFFFFF;
+    border: 1px solid #334155;
+    padding: 6px 10px;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+QPushButton#AutoDrawerHandle {
+    background-color: #0F766E;
+    color: #FFFFFF;
+    border: none;
+    border-top-right-radius: 10px;
+    border-bottom-right-radius: 10px;
+}
+
+QPushButton#AutoDrawerHandle:hover {
+    background-color: #115E59;
+}
+
+QFrame#AutoDrawerPanel {
+    background-color: #FFFFFF;
+    border: 1px solid #CBD5E1;
+    border-left: none;
+    border-top-right-radius: 12px;
+    border-bottom-right-radius: 12px;
+}
+
+QPushButton#DrawerNavBtn {
+    background-color: #F8FAFC;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    color: #1E293B;
+    font-size: 14px;
+    font-weight: 700;
+    padding: 9px 12px;
+    text-align: right;
+}
+
+QPushButton#DrawerNavBtn:hover {
+    background-color: #F0FDFA;
+    border: 1px solid #99F6E4;
+    color: #0F766E;
 }
 
 QHeaderView::section {
@@ -2834,43 +3208,34 @@ class StatsDialog(QDialog):
         layout.setSpacing(10)
 
         top = QHBoxLayout()
-        top.setSpacing(6)
-        top.addWidget(QLabel("التاريخ (2026-12-14):"))
-        self.date_entry = QLineEdit()
-        self.date_entry.setPlaceholderText("YYYY-MM-DD (فارغ = من البداية لليوم)")
-        self.date_entry.setFixedWidth(185)
-        self.date_entry.returnPressed.connect(self.load_stats)
-        top.addWidget(self.date_entry)
+        top.setSpacing(8)
+        self.date_filter_btn = _CompactDateFilterButton(self, placeholder="التاريخ: الكل")
+        self.date_filter_btn.filterChanged.connect(self.load_stats)
+        top.addWidget(self.date_filter_btn)
 
-        today_btn = QPushButton("اليوم")
-        today_btn.clicked.connect(lambda: (self.date_entry.setText(str(date.today())), self.load_stats()))
-        top.addWidget(today_btn)
+        for lbl_p, fn_p in [
+            ("اليوم", lambda: self.date_filter_btn.set_filter("day", str(date.today()))),
+            ("هذا الشهر", lambda: self.date_filter_btn.set_filter("month", str(date.today())[:7])),
+            ("هذه السنة", lambda: self.date_filter_btn.set_filter("year", str(date.today().year))),
+        ]:
+            bp = QPushButton(lbl_p)
+            bp.setStyleSheet("padding:5px 10px; font-size:12px; font-weight:700;")
+            bp.clicked.connect(fn_p)
+            top.addWidget(bp)
 
-        top.addWidget(QLabel("الشهر:"))
-        self.month_entry = QLineEdit()
-        self.month_entry.setPlaceholderText("2026-12")
-        self.month_entry.setFixedWidth(90)
-        top.addWidget(self.month_entry)
-
-        top.addWidget(QLabel("السنة:"))
-        self.year_entry = QLineEdit()
-        self.year_entry.setPlaceholderText("2026")
-        self.year_entry.setFixedWidth(72)
-        top.addWidget(self.year_entry)
-
-        top.addWidget(QLabel("العميل:"))
         self.cust_entry = QLineEdit()
-        self.cust_entry.setPlaceholderText("اسم العميل...")
-        self.cust_entry.setFixedWidth(135)
+        self.cust_entry.setPlaceholderText("بحث بالعميل...")
+        self.cust_entry.setFixedWidth(165)
+        self.cust_entry.returnPressed.connect(self.load_stats)
         top.addWidget(self.cust_entry)
 
         top.addStretch(1)
 
-        clr_btn = QPushButton("من البداية لليوم")
+        clr_btn = QPushButton("الكل")
         clr_btn.clicked.connect(self._clear_date_filters)
         top.addWidget(clr_btn)
 
-        show_btn = QPushButton("عرض التقرير")
+        show_btn = QPushButton("تحديث")
         show_btn.setObjectName("PrimaryBtn")
         show_btn.clicked.connect(self.load_stats)
         top.addWidget(show_btn)
@@ -2883,13 +3248,13 @@ class StatsDialog(QDialog):
         self.summary_lbl = QLabel("")
         self.summary_lbl.setWordWrap(True)
         self.summary_lbl.setStyleSheet(
-            "background:#ECFDF5; border:1px solid #A7F3D0; border-radius:8px; padding:10px; font-weight:700; color:#065F46;"
+            "background:#F8FAFC; border:1px solid #CBD5E1; border-radius:8px; padding:8px 12px; font-size:13px; font-weight:700; color:#0F172A;"
         )
         layout.addWidget(self.summary_lbl)
 
         self.tabs = QTabWidget()
 
-        # Tab 1 (Main): Full & Partial Production Statements + Surplus Stock + General Inventory
+        # Tab 1: Dedicated full-height Production Statement
         prod_page = QWidget()
         pv = QVBoxLayout(prod_page)
         pv.setContentsMargins(6, 8, 6, 6)
@@ -2897,7 +3262,7 @@ class StatsDialog(QDialog):
 
         p_flt = QHBoxLayout()
         p_flt.setSpacing(8)
-        p_flt.addWidget(QLabel("كشف الإنتاج (كامل / جزئي):"))
+        p_flt.addWidget(QLabel("الحالة:"))
         self.cb_prod_state = QComboBox()
         self.cb_prod_state.addItems(["الكل", "كامل", "جزئي"])
         self.cb_prod_state.currentTextChanged.connect(lambda _t: self.load_stats())
@@ -2921,63 +3286,70 @@ class StatsDialog(QDialog):
         self.t_prod_full.verticalHeader().setVisible(False)
         self.t_prod_full.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.t_prod_full.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        pv.addWidget(self.t_prod_full, 3)
+        pv.addWidget(self.t_prod_full, 1)
+        self.tabs.addTab(prod_page, "1) كشف الإنتاج")
 
+        # Tab 2: Dedicated full-height Production Stock (Surplus + Manual)
+        stock_page = QWidget()
+        sv = QVBoxLayout(stock_page)
+        sv.setContentsMargins(6, 8, 6, 6)
+        sv.setSpacing(8)
         stock_hdr = QHBoxLayout()
-        lbl_stk = QLabel("الإنتاج المخزني (الفائض المخزون):")
+        lbl_stk = QLabel("الإنتاج المخزني (الفائض والإدخال المباشر)")
         lbl_stk.setObjectName("SectionTitle")
         stock_hdr.addWidget(lbl_stk)
         stock_hdr.addStretch(1)
         self.lbl_stock_count = QLabel("")
         self.lbl_stock_count.setObjectName("StatLabel")
         stock_hdr.addWidget(self.lbl_stock_count)
-        pv.addLayout(stock_hdr)
+        sv.addLayout(stock_hdr)
 
         self.t_prod_stock = QTableWidget(0, 7)
         self.t_prod_stock.setHorizontalHeaderLabels(
-            ["التاريخ", "رقم الطلب", "العدد", "القياس", "اللون", "الموديل", "النوع"]
+            ["التاريخ", "المصدر / الطلب", "العدد", "القياس", "اللون", "الموديل", "النوع"]
         )
         self.t_prod_stock.verticalHeader().setVisible(False)
         self.t_prod_stock.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.t_prod_stock.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        pv.addWidget(self.t_prod_stock, 2)
+        sv.addWidget(self.t_prod_stock, 1)
+        self.tabs.addTab(stock_page, "2) الإنتاج المخزني")
 
-        # General Inventory Summary Strip at the bottom
-        inv_frame = QFrame()
-        inv_frame.setStyleSheet(
-            "background:#F8FAFC; border:1px solid #CBD5E1; border-radius:8px; padding:6px;"
-        )
-        inv_l = QVBoxLayout(inv_frame)
-        inv_l.setContentsMargins(10, 8, 10, 8)
-        inv_l.setSpacing(4)
-        inv_title = QLabel("الجرد العام للإنتاج والمخزون")
-        inv_title.setStyleSheet("font-size:14px; font-weight:700; color:#0F172A;")
+        # Tab 3: Spacious General Inventory Summary Cards
+        inv_page = QWidget()
+        inv_l = QVBoxLayout(inv_page)
+        inv_l.setContentsMargins(12, 14, 12, 12)
+        inv_l.setSpacing(12)
+        inv_title = QLabel("الجرد العام للإنتاج والمخزون حسب الفئة")
+        inv_title.setStyleSheet("font-size:16px; font-weight:800; color:#0F172A;")
         inv_l.addWidget(inv_title)
 
-        cards_row = QHBoxLayout()
-        cards_row.setSpacing(8)
+        inv_grid = QGridLayout()
+        inv_grid.setSpacing(12)
         self.lbl_inv_cnc = QLabel("أبواب CNC: 0")
         self.lbl_inv_ready = QLabel("أبواب جاهزة: 0")
         self.lbl_inv_jar = QLabel("الجراجيب: 0")
         self.lbl_inv_cov = QLabel("الكفرات: 0")
         self.lbl_inv_meters = QLabel("الجرجوب بالمتر: 0 م (0)\nالكفر بالمتر: 0 م (0)")
-        for w, bg, brd, fg in (
+        for idx_c, (w, bg, brd, fg) in enumerate((
             (self.lbl_inv_cnc, "#F0F9FF", "#BAE6FD", "#075985"),
             (self.lbl_inv_ready, "#FFFBEB", "#FDE68A", "#92400E"),
             (self.lbl_inv_jar, "#F0FDFA", "#99F6E4", "#115E59"),
             (self.lbl_inv_cov, "#EEF2FF", "#C7D2FE", "#3730A3"),
             (self.lbl_inv_meters, "#ECFDF5", "#6EE7B7", "#065F46"),
-        ):
+        )):
             w.setWordWrap(True)
+            w.setMinimumHeight(110)
             w.setAlignment(Qt.AlignmentFlag.AlignCenter)
             w.setStyleSheet(
-                f"background:{bg}; border:1px solid {brd}; border-radius:8px; padding:8px; font-size:12.5px; font-weight:700; color:{fg};"
+                f"background:{bg}; border:1px solid {brd}; border-radius:12px; padding:16px; font-size:15px; font-weight:800; color:{fg};"
             )
-            cards_row.addWidget(w, 1)
-        inv_l.addLayout(cards_row)
-        pv.addWidget(inv_frame)
-
-        self.tabs.addTab(prod_page, "1) كشوفات الإنتاج والمخزون والجرد العام")
+            if idx_c < 4:
+                inv_grid.addWidget(w, idx_c // 2, idx_c % 2)
+            else:
+                inv_grid.addWidget(w, 2, 0, 1, 2)
+        inv_l.addLayout(inv_grid)
+        inv_l.addStretch(1)
+        self.tabs.addTab(inv_page, "3) الجرد العام")
 
         self.t2 = QTableWidget(0, 7)
         self.t2.setHorizontalHeaderLabels(
@@ -2985,19 +3357,19 @@ class StatsDialog(QDialog):
         )
         self.t2.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.t2.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.tabs.addTab(self.t2, "2) ملخص سحب العملاء")
+        self.tabs.addTab(self.t2, "4) ملخص العملاء")
 
         self.t3 = QTableWidget(0, 4)
         self.t3.setHorizontalHeaderLabels(["القياس", "عدد الابواب", "قيمة الابواب $", "عدد الفواتير"])
         self.t3.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.t3.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.tabs.addTab(self.t3, "3) القياسات المطلوبة")
+        self.tabs.addTab(self.t3, "5) القياسات المطلوبة")
 
         self.t4 = QTableWidget(0, 4)
         self.t4.setHorizontalHeaderLabels(["الموديل", "اللون", "العدد", "القيمة $"])
         self.t4.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.t4.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.tabs.addTab(self.t4, "4) اللون + الموديل سوية")
+        self.tabs.addTab(self.t4, "6) اللون + الموديل")
 
         if not self.can_view_finance:
             self.t2.setColumnHidden(3, True)
@@ -3026,9 +3398,7 @@ class StatsDialog(QDialog):
         self.load_stats()
 
     def _clear_date_filters(self) -> None:
-        self.date_entry.clear()
-        self.month_entry.clear()
-        self.year_entry.clear()
+        self.date_filter_btn.clear_filter()
         self.cust_entry.clear()
         self.load_stats()
 
@@ -3050,11 +3420,7 @@ class StatsDialog(QDialog):
         self.t4.setRowCount(0)
 
         cust = self.cust_entry.text().strip()
-        exact_d = normalize_digits(self.date_entry.text().strip().replace("/", "-"))
-        m = normalize_digits(self.month_entry.text().strip().replace("/", "-"))
-        y = normalize_digits(self.year_entry.text().strip())
-        if m and len(m) == 2 and m.isdigit():
-            m = f"{date.today().year}-{m}"
+        exact_d, m, y = self.date_filter_btn.get_parts()
 
         # Load all orders map for classification & customer matching
         all_orders_map: dict[str, dict] = {}
@@ -5750,6 +6116,112 @@ class WarehouseDialog(QDialog):
 
         tabs.addTab(p_trim, "7) تركيبة الجراجيب والكفرات")
 
+        # Tab 8: أنواع الكيلونات (معاينة الشكل والاسم والعدد — تعديل يدوي فقط)
+        p_locks = QWidget()
+        v_locks = QVBoxLayout(p_locks)
+        v_locks.setContentsMargins(10, 10, 10, 10)
+        v_locks.setSpacing(10)
+
+        lbl_lock_note = QLabel(
+            "إدارة أنواع الكيلونات المتوفرة في المخزن (صورة / شكل الكيلون + الاسم + العدد). "
+            "تظهر هذه القائمة مباشرة في فاتورة الطلب للاختيار، ويتم تعديل العدد يدوياً هنا بدون خصم تلقائي."
+        )
+        lbl_lock_note.setWordWrap(True)
+        lbl_lock_note.setStyleSheet(
+            "background:#F0FDFA; border:1px solid #99F6E4; border-radius:6px; padding:8px 10px; color:#0F766E; font-weight:600;"
+        )
+        v_locks.addWidget(lbl_lock_note)
+
+        lock_form_box = QFrame()
+        lock_form_box.setObjectName("Card")
+        lf_lay = QHBoxLayout(lock_form_box)
+        lf_lay.setContentsMargins(12, 10, 12, 10)
+        lf_lay.setSpacing(14)
+
+        # Right side: fields
+        lf_grid = QGridLayout()
+        lf_grid.setSpacing(8)
+        self._editing_lock_id: Optional[int] = None
+        self._lock_image_token: str = "__KEEP__"
+
+        self.lock_name_inp = QLineEdit()
+        self.lock_name_inp.setPlaceholderText("مثال: كيلون تركي ذهبي")
+        self.lock_qty_sp = QDoubleSpinBox()
+        self.lock_qty_sp.setRange(0, 1_000_000)
+        self.lock_qty_sp.setDecimals(0)
+        self.lock_min_sp = QDoubleSpinBox()
+        self.lock_min_sp.setRange(0, 1_000_000)
+        self.lock_min_sp.setDecimals(0)
+        self.lock_notes_inp = QLineEdit()
+        self.lock_notes_inp.setPlaceholderText("ملاحظات اختيارية (الماركة / اللون / الموديل)...")
+
+        lf_grid.addWidget(QLabel("اسم الكيلون:"), 0, 0)
+        lf_grid.addWidget(self.lock_name_inp, 0, 1, 1, 3)
+        lf_grid.addWidget(QLabel("العدد المتوفر:"), 1, 0)
+        lf_grid.addWidget(self.lock_qty_sp, 1, 1)
+        lf_grid.addWidget(QLabel("حد التنبيه:"), 1, 2)
+        lf_grid.addWidget(self.lock_min_sp, 1, 3)
+        lf_grid.addWidget(QLabel("ملاحظات:"), 2, 0)
+        lf_grid.addWidget(self.lock_notes_inp, 2, 1, 1, 3)
+
+        lock_btns = QHBoxLayout()
+        btn_lock_save = QPushButton("حفظ الكيلون")
+        btn_lock_save.setObjectName("SaveBtn")
+        btn_lock_save.clicked.connect(self._save_lock_type)
+        btn_lock_new = QPushButton("إضافة جديد")
+        btn_lock_new.clicked.connect(self._reset_lock_form)
+        btn_lock_del = QPushButton("حذف المحدد")
+        btn_lock_del.setObjectName("DeleteBtn")
+        btn_lock_del.clicked.connect(self._delete_lock_type)
+        lock_btns.addWidget(btn_lock_save)
+        lock_btns.addWidget(btn_lock_new)
+        lock_btns.addWidget(btn_lock_del)
+        lock_btns.addStretch(1)
+        lf_grid.addLayout(lock_btns, 3, 0, 1, 4)
+        lf_lay.addLayout(lf_grid, 1)
+
+        # Left side: image preview & picker
+        img_col = QVBoxLayout()
+        img_col.setSpacing(6)
+        self.lock_img_preview = QLabel("لا توجد صورة")
+        self.lock_img_preview.setFixedSize(116, 116)
+        self.lock_img_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lock_img_preview.setStyleSheet(
+            "background:#F8FAFC; border:1px dashed #94A3B8; border-radius:8px; color:#64748B; font-size:11px;"
+        )
+        img_btn_row = QHBoxLayout()
+        btn_lock_img = QPushButton("اختيار صورة")
+        btn_lock_img.clicked.connect(self._choose_lock_image)
+        btn_lock_img_clr = QPushButton("مسح")
+        btn_lock_img_clr.clicked.connect(self._clear_lock_image)
+        img_btn_row.addWidget(btn_lock_img)
+        img_btn_row.addWidget(btn_lock_img_clr)
+        img_col.addWidget(self.lock_img_preview, 0, Qt.AlignmentFlag.AlignCenter)
+        img_col.addLayout(img_btn_row)
+        lf_lay.addLayout(img_col)
+
+        v_locks.addWidget(lock_form_box)
+
+        self.lock_types_table = QTableWidget(0, 6)
+        self.lock_types_table.setHorizontalHeaderLabels(["المعرف", "الشكل", "اسم الكيلون", "العدد المتوفر", "حد التنبيه / الحالة", "ملاحظات"])
+        self.lock_types_table.setColumnHidden(0, True)
+        self.lock_types_table.verticalHeader().setVisible(False)
+        self.lock_types_table.verticalHeader().setDefaultSectionSize(56)
+        self.lock_types_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.lock_types_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.lock_types_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        lh = self.lock_types_table.horizontalHeader()
+        lh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.lock_types_table.setColumnWidth(1, 74)
+        lh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        lh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        lh.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        lh.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        self.lock_types_table.cellClicked.connect(self._on_lock_row_clicked)
+        v_locks.addWidget(self.lock_types_table, 1)
+
+        tabs.addTab(p_locks, "8) أنواع الكيلونات")
+
         layout.addWidget(tabs, 1)
         self._item_meta: dict[str, tuple[str, float, str, str, str, str]] = {}
         self._cached_rows: list[tuple] = []
@@ -5757,6 +6229,7 @@ class WarehouseDialog(QDialog):
         self._on_incoming_kind_changed()
         self._update_filter_btn_styles()
         self._reload()
+        self._reload_lock_types_tab()
 
     def _update_filter_btn_styles(self) -> None:
         for fkey, btn in self.bal_filter_btns.items():
@@ -7190,6 +7663,161 @@ class WarehouseDialog(QDialog):
             self._reload_trim_bom_tab()
             self._update_preview_tab()
 
+    # ---------------- Tab 8: Lock Types Catalog Handlers ----------------
+    def _set_lock_image_preview(self, img_src: str) -> None:
+        s = str(img_src or "").strip()
+        pix = QPixmap()
+        if s.startswith("data:image/") and "," in s:
+            try:
+                raw = base64.b64decode(s.split(",", 1)[1])
+                pix.loadFromData(raw)
+            except Exception:
+                pass
+        elif s and os.path.exists(s):
+            pix.load(s)
+        if not pix.isNull():
+            self.lock_img_preview.setPixmap(
+                pix.scaled(108, 108, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            )
+            self.lock_img_preview.setText("")
+        else:
+            self.lock_img_preview.clear()
+            self.lock_img_preview.setText("لا توجد صورة")
+
+    def _reload_lock_types_tab(self) -> None:
+        if not hasattr(self, "lock_types_table"):
+            return
+        rows = self.db.get_lock_types()
+        self._lock_rows_cache = rows
+        self.lock_types_table.setRowCount(len(rows))
+        for r_idx, (lid, name, qty, min_a, img_p, notes, _suid, _upd) in enumerate(rows):
+            self.lock_types_table.setItem(r_idx, 0, QTableWidgetItem(str(lid)))
+            thumb_lbl = QLabel()
+            thumb_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            s_img = str(img_p or "").strip()
+            pix = QPixmap()
+            if s_img.startswith("data:image/") and "," in s_img:
+                try:
+                    pix.loadFromData(base64.b64decode(s_img.split(",", 1)[1]))
+                except Exception:
+                    pass
+            elif s_img and os.path.exists(s_img):
+                pix.load(s_img)
+            if not pix.isNull():
+                thumb_lbl.setPixmap(pix.scaled(46, 46, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            else:
+                thumb_lbl.setText("—")
+                thumb_lbl.setStyleSheet("color:#94A3B8; font-size:12px;")
+            self.lock_types_table.setCellWidget(r_idx, 1, thumb_lbl)
+
+            it_name = QTableWidgetItem(str(name or ""))
+            it_name.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            f_b = it_name.font()
+            f_b.setBold(True)
+            it_name.setFont(f_b)
+            self.lock_types_table.setItem(r_idx, 2, it_name)
+
+            q_f = _to_float(qty)
+            m_f = _to_float(min_a)
+            it_qty = QTableWidgetItem("—" if str(name).strip() == "بدون" else f"{q_f:g}")
+            it_qty.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.lock_types_table.setItem(r_idx, 3, it_qty)
+
+            if str(name).strip() == "بدون":
+                st_txt, st_col = "افتراضي", "#64748B"
+            elif m_f > 0 and q_f <= 0:
+                st_txt, st_col = f"حد {m_f:g} · نفذ!", "#B91C1C"
+            elif m_f > 0 and q_f <= m_f:
+                st_txt, st_col = f"حد {m_f:g} · حرج ⚠️", "#B45309"
+            elif q_f > 0:
+                st_txt, st_col = (f"حد {m_f:g} · متوفر ✅" if m_f > 0 else "متوفر ✅"), "#047857"
+            else:
+                st_txt, st_col = "غير محدد", "#64748B"
+            it_st = QTableWidgetItem(st_txt)
+            it_st.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            it_st.setForeground(QColor(st_col))
+            self.lock_types_table.setItem(r_idx, 4, it_st)
+
+            it_nt = QTableWidgetItem(str(notes or ""))
+            it_nt.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.lock_types_table.setItem(r_idx, 5, it_nt)
+
+    def _on_lock_row_clicked(self, row: int, _col: int) -> None:
+        rows = getattr(self, "_lock_rows_cache", [])
+        if not (0 <= row < len(rows)):
+            return
+        lid, name, qty, min_a, img_p, notes, _suid, _upd = rows[row]
+        self._editing_lock_id = int(lid)
+        self._lock_image_token = "__KEEP__"
+        self.lock_name_inp.setText(str(name or ""))
+        self.lock_qty_sp.setValue(_to_float(qty))
+        self.lock_min_sp.setValue(_to_float(min_a))
+        self.lock_notes_inp.setText(str(notes or ""))
+        self._set_lock_image_preview(str(img_p or ""))
+
+    def _choose_lock_image(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "اختيار صورة الكيلون", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp)"
+        )
+        if not path:
+            return
+        data_url = image_path_to_data_url(path, max_bytes=60 * 1024)
+        if not data_url:
+            QMessageBox.warning(self, "تنبيه", "تعذّر قراءة الصورة المختارة.")
+            return
+        self._lock_image_token = data_url
+        self._set_lock_image_preview(data_url)
+
+    def _clear_lock_image(self) -> None:
+        self._lock_image_token = ""
+        self._set_lock_image_preview("")
+
+    def _reset_lock_form(self) -> None:
+        self._editing_lock_id = None
+        self._lock_image_token = ""
+        self.lock_name_inp.clear()
+        self.lock_qty_sp.setValue(0)
+        self.lock_min_sp.setValue(0)
+        self.lock_notes_inp.clear()
+        self._set_lock_image_preview("")
+        self.lock_name_inp.setFocus()
+
+    def _save_lock_type(self) -> None:
+        try:
+            self.db.save_lock_type(
+                name=self.lock_name_inp.text().strip(),
+                qty=self.lock_qty_sp.value(),
+                min_alert=self.lock_min_sp.value(),
+                image_path=self._lock_image_token,
+                notes=self.lock_notes_inp.text().strip(),
+                lock_id=self._editing_lock_id,
+            )
+            self._reset_lock_form()
+            self._reload_lock_types_tab()
+            QMessageBox.information(self, "تم", "تم حفظ بيانات الكيلون بنجاح وتحديث قائمة الطلبات.")
+        except Exception as e:
+            QMessageBox.warning(self, "تنبيه", str(e))
+
+    def _delete_lock_type(self) -> None:
+        row = self.lock_types_table.currentRow()
+        if row < 0:
+            QMessageBox.warning(self, "تنبيه", "اختر نوع كيلون من الجدول أولاً.")
+            return
+        it_id = self.lock_types_table.item(row, 0)
+        it_nm = self.lock_types_table.item(row, 2)
+        if not it_id:
+            return
+        lid = _to_int(it_id.text())
+        lnm = it_nm.text() if it_nm else ""
+        if QMessageBox.question(self, "تأكيد الحذف", f"حذف نوع الكيلون «{lnm}»؟") != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.db.delete_lock_type(lid)
+            self._reset_lock_form()
+            self._reload_lock_types_tab()
+        except Exception as e:
+            QMessageBox.warning(self, "تنبيه", str(e))
+
     def _add_incoming(self) -> None:
         raw_nm = self.in_name.currentText().strip()
         qty = self.in_qty.value()
@@ -7453,12 +8081,12 @@ class WarehouseDialog(QDialog):
 
 
 class ProductionStockDialog(QDialog):
-    """الانتاج المخزني: النوع / القياس حسب النوع / اللون / الموديل للباب / العدد / من اي فاتورة"""
+    """الانتاج المخزني: الفائض من الطلبات + إدخال مخزون جديد يدوي بدون طلب مسبق"""
     def __init__(self, db, parent=None):
         super().__init__(parent)
         self.db = db
-        self.setWindowTitle("الانتاج المخزني - الفائض")
-        self.resize(820, 520)
+        self.setWindowTitle("الانتاج المخزني — الفائض والإدخال المباشر")
+        self.resize(900, 560)
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         layout = QVBoxLayout(self)
         filt = QHBoxLayout()
@@ -7467,20 +8095,28 @@ class ProductionStockDialog(QDialog):
         self.cb_type.addItems(["الكل", "باب", "جرجوبة", "كفرات"])
         self.cb_type.currentTextChanged.connect(self._reload)
         filt.addWidget(self.cb_type)
-        filt.addWidget(QLabel("بحث (لون / موديل / فاتورة):"))
+        filt.addWidget(QLabel("بحث:"))
         self.inp_search = QLineEdit()
+        self.inp_search.setPlaceholderText("لون / موديل / قياس / مصدر...")
         self.inp_search.textChanged.connect(self._reload)
-        filt.addWidget(self.inp_search)
-        filt.addStretch(1)
+        filt.addWidget(self.inp_search, 1)
+        add_btn = QPushButton("+ إدخال مخزون جديد")
+        add_btn.setObjectName("PrimaryBtn")
+        add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_btn.clicked.connect(self._add_manual)
+        filt.addWidget(add_btn)
         layout.addLayout(filt)
-        self.table = QTableWidget(0, 8)
-        self.table.setHorizontalHeaderLabels(["المعرف", "النوع", "القياس", "اللون", "الموديل", "العدد", "من فاتورة", "تاريخ الدخول"])
+        self.table = QTableWidget(0, 9)
+        self.table.setHorizontalHeaderLabels(["المعرف", "النوع", "القياس", "اللون", "الموديل", "العدد", "المصدر / الفاتورة", "تاريخ الدخول", "ملاحظات"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.setColumnHidden(0, True)
         layout.addWidget(self.table, 1)
+        self.lbl_totals = QLabel("")
+        self.lbl_totals.setStyleSheet("font-size:12.5px; font-weight:700; color:#0F766E; padding:4px 2px;")
+        layout.addWidget(self.lbl_totals)
         btns = QHBoxLayout()
         use_btn = QPushButton("استخدام لطلب جديد")
         use_btn.clicked.connect(self._use)
@@ -7499,27 +8135,93 @@ class ProductionStockDialog(QDialog):
         layout.addLayout(btns)
         self._reload()
     def _rows(self):
-        rows = self.db.get_production_stock()
+        rows = self.db.get_production_stock_full()
         typ = self.cb_type.currentText().strip()
-        q = self.inp_search.text().strip()
+        q = self.inp_search.text().strip().lower()
         out = []
         for r in rows:
             if typ != "الكل" and str(r[1]) != typ:
                 continue
-            if q and q not in f"{r[3]} {r[4]} {r[6]} {r[2]}":
+            if q and q not in f"{r[3]} {r[4]} {r[6]} {r[2]} {r[8]}".lower():
                 continue
             out.append(r)
         return out
     def _reload(self):
         rows = self._rows()
         self.table.setRowCount(len(rows))
+        tot_d = tot_j = tot_k = 0
         for i, r in enumerate(rows):
-            vals = [r[0], r[1], r[2], r[3], r[4] or "-", r[5], r[6], r[7]]
+            src_disp = str(r[6] or "إدخال يدوي").strip()
+            vals = [r[0], r[1], r[2], r[3], r[4] or "-", r[5], src_disp, r[7], r[8] or "-"]
+            if str(r[1]) == "باب":
+                tot_d += _to_int(r[5])
+            elif str(r[1]) == "جرجوبة":
+                tot_j += _to_int(r[5])
+            else:
+                tot_k += _to_int(r[5])
             for c, v in enumerate(vals):
                 it = QTableWidgetItem(str(v))
-                if c in (2, 5, 6):
+                if c in (2, 5, 6, 7):
                     it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.table.setItem(i, c, it)
+        self.lbl_totals.setText(
+            f"الإجمالي المعروض: {tot_d + tot_j + tot_k} قطعة  |  أبواب: {tot_d} · جراجيب: {tot_j} · كفرات: {tot_k}"
+        )
+    def _add_manual(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("إدخال مخزون جديد (بدون طلب مسبق)")
+        dlg.resize(440, 380)
+        dlg.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        fl = QFormLayout(dlg)
+        fl.setContentsMargins(16, 16, 16, 16)
+        fl.setSpacing(10)
+        cb_t = QComboBox()
+        cb_t.addItems(["باب", "جرجوبة", "كفرات"])
+        inp_m = QLineEdit()
+        inp_m.setPlaceholderText("مثال: 215×90")
+        inp_c = QLineEdit()
+        inp_c.setPlaceholderText("مثال: جوزي / أبيض")
+        inp_md = QLineEdit()
+        inp_md.setPlaceholderText("مثال: CNC-01 (للأبواب)")
+        sp_q = QSpinBox()
+        sp_q.setRange(1, 999999)
+        sp_q.setValue(1)
+        cb_src = QComboBox()
+        cb_src.setEditable(True)
+        cb_src.addItems(["رصيد أول المدة", "إنتاج مباشر للمخزن", "إدخال يدوي"])
+        inp_dt = QLineEdit(str(date.today()))
+        inp_nt = QLineEdit()
+        inp_nt.setPlaceholderText("ملاحظات اختيارية...")
+        fl.addRow("النوع:", cb_t)
+        fl.addRow("القياس:", inp_m)
+        fl.addRow("اللون:", inp_c)
+        fl.addRow("الموديل:", inp_md)
+        fl.addRow("العدد:", sp_q)
+        fl.addRow("المصدر:", cb_src)
+        fl.addRow("تاريخ الدخول:", inp_dt)
+        fl.addRow("ملاحظات:", inp_nt)
+        bb = QHBoxLayout()
+        btn_ok = QPushButton("حفظ للمخزون")
+        btn_ok.setObjectName("PrimaryBtn")
+        btn_cn = QPushButton("إلغاء")
+        btn_cn.clicked.connect(dlg.reject)
+        btn_ok.clicked.connect(dlg.accept)
+        bb.addStretch(1)
+        bb.addWidget(btn_cn)
+        bb.addWidget(btn_ok)
+        fl.addRow(bb)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.db.add_manual_production_stock(
+                item_type=cb_t.currentText().strip(),
+                measure=inp_m.text().strip(),
+                color=inp_c.text().strip(),
+                model=inp_md.text().strip(),
+                qty=sp_q.value(),
+                source_label=cb_src.currentText().strip() or "إدخال يدوي",
+                created_date=inp_dt.text().strip() or str(date.today()),
+                notes=inp_nt.text().strip(),
+            )
+            self._reload()
     def _cur(self):
         row = self.table.currentRow()
         if row < 0:
@@ -7763,10 +8465,13 @@ class UsersAdminDialog(QDialog):
         t_btns = QHBoxLayout()
         btn_rst = QPushButton("تصفير العداد")
         btn_rst.clicked.connect(self._reset_usage)
+        btn_rst_pw = QPushButton("🔑 إعادة تعيين كلمة المرور")
+        btn_rst_pw.clicked.connect(self._reset_password)
         btn_del = QPushButton("حذف الحساب المحدد")
         btn_del.setObjectName("DeleteBtn")
         btn_del.clicked.connect(self._delete_user)
         t_btns.addWidget(btn_rst)
+        t_btns.addWidget(btn_rst_pw)
         t_btns.addWidget(btn_del)
         t_btns.addStretch(1)
         left_col.addLayout(t_btns)
@@ -8013,6 +8718,25 @@ class UsersAdminDialog(QDialog):
         self.db.reset_user_usage(self.editing_user_id)
         self._reload()
 
+    def _reset_password(self) -> None:
+        if not self.editing_user_id:
+            QMessageBox.warning(self, "تنبيه", "اختر حساباً من الجدول أولاً.")
+            return
+        new_pw, ok = QInputDialog.getText(
+            self,
+            "إعادة تعيين كلمة المرور",
+            "أدخل كلمة المرور المؤقتة الجديدة (4 أحرف على الأقل):",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok or not new_pw:
+            return
+        ok_r, msg = self.db.reset_user_password(self.editing_user_id, new_pw)
+        if not ok_r:
+            QMessageBox.warning(self, "تنبيه", msg)
+            return
+        QMessageBox.information(self, "تم", msg)
+        self._reload()
+
     def _delete_user(self) -> None:
         if not self.editing_user_id:
             return
@@ -8149,12 +8873,12 @@ def build_delta_payload(db: LegacyDoorsDB) -> dict:
             "qty": _to_int(r[5]),
             "sourceOrderNo": str(r[6] or ""),
             "createdDate": str(r[7] or ""),
-            "notes": "",
+            "notes": str(r[10] or ""),
             "updatedAt": str(r[9] or ""),
         }
         for r in db.cur.execute(
             "SELECT id, item_type, measure, color, model, qty, source_order_no, created_date, "
-            "COALESCE(sync_uid,''), COALESCE(updated_at,'') FROM production_stock WHERE qty>0"
+            "COALESCE(sync_uid,''), COALESCE(updated_at,''), COALESCE(notes,'') FROM production_stock WHERE qty>0"
         ).fetchall()
     ]
     ps_movs = [
@@ -8289,6 +9013,18 @@ def build_delta_payload(db: LegacyDoorsDB) -> dict:
         "cncModels": cnc_models_out,
         "bomRules": bom_out,
         "trimBomRules": trim_bom_out,
+        "lockTypeItems": [
+            {
+                "id": str(r[6] or "").strip() or f"lock-row-{r[0]}",
+                "name": str(r[1] or ""),
+                "qty": _to_float(r[2]),
+                "minAlert": _to_float(r[3]),
+                "imageData": image_path_to_data_url(str(r[4] or "")),
+                "notes": str(r[5] or ""),
+                "updatedAt": str(r[7] or ""),
+            }
+            for r in db.get_lock_types()
+        ],
         "users": users_out,
         "lists": {
             "sizes": db.get_opts("measure") or ["90×215", "90×233", "210×90", "220×90"],
@@ -8301,6 +9037,105 @@ def build_delta_payload(db: LegacyDoorsDB) -> dict:
         "settings": {"maxUsersLimit": db.get_max_users_limit()},
         "tombstones": db.get_tombstones(),
     }
+
+
+def _rec_sha256(obj) -> str:
+    raw = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+_SYNC_COLLECTION_KEYS: list[tuple[str, str]] = [
+    ("orders", "orderNumber"),
+    ("productionStock", "id"),
+    ("productionStockMovements", "id"),
+    ("warehouseItems", "name"),
+    ("warehouseMovements", "id"),
+    ("cncModels", "id"),
+    ("bomRules", "id"),
+    ("trimBomRules", "id"),
+    ("lockTypeItems", "id"),
+    ("users", "username"),
+]
+
+
+def compute_payload_record_hashes(payload: dict) -> dict:
+    hashes: dict = {}
+    for col, key_field in _SYNC_COLLECTION_KEYS:
+        m: dict[str, str] = {}
+        for item in payload.get(col) or []:
+            if not isinstance(item, dict):
+                continue
+            rk = str(item.get(key_field) or "").strip()
+            if col == "users":
+                rk = rk.lower()
+            if rk:
+                m[rk] = _rec_sha256(item)
+        hashes[col] = m
+    hashes["lists"] = _rec_sha256(
+        {"lists": payload.get("lists"), "listsUpdatedAt": payload.get("listsUpdatedAt", "")}
+    )
+    hashes["settings"] = _rec_sha256(payload.get("settings") or {})
+    hashes["tombstones"] = _rec_sha256(payload.get("tombstones") or {})
+    return hashes
+
+
+def build_incremental_delta_payload(full_payload: dict, prev_hashes: dict) -> tuple[dict, dict, int]:
+    """Return (payload_to_send, new_hashes, changed_records_count).
+    First sync (empty prev_hashes) sends the full payload once; subsequent syncs send ONLY changed records.
+    """
+    new_hashes = compute_payload_record_hashes(full_payload)
+    if not isinstance(prev_hashes, dict) or not prev_hashes:
+        full_copy = dict(full_payload)
+        full_copy["incremental"] = False
+        return full_copy, new_hashes, -1
+
+    diff: dict = {"incremental": True}
+    changed = 0
+    for col, key_field in _SYNC_COLLECTION_KEYS:
+        prev_map = prev_hashes.get(col) if isinstance(prev_hashes.get(col), dict) else {}
+        cur_map = new_hashes.get(col) or {}
+        col_diff = []
+        for item in full_payload.get(col) or []:
+            if not isinstance(item, dict):
+                continue
+            rk = str(item.get(key_field) or "").strip()
+            if col == "users":
+                rk = rk.lower()
+            if rk and prev_map.get(rk) != cur_map.get(rk):
+                col_diff.append(item)
+        diff[col] = col_diff
+        changed += len(col_diff)
+
+    if prev_hashes.get("lists") != new_hashes.get("lists"):
+        diff["lists"] = full_payload.get("lists")
+        diff["listsUpdatedAt"] = full_payload.get("listsUpdatedAt", "")
+        changed += 1
+    if prev_hashes.get("settings") != new_hashes.get("settings"):
+        diff["settings"] = full_payload.get("settings")
+        changed += 1
+    if prev_hashes.get("tombstones") != new_hashes.get("tombstones"):
+        diff["tombstones"] = full_payload.get("tombstones")
+        changed += 1
+
+    return diff, new_hashes, changed
+
+
+def _load_pushed_hashes(db: LegacyDoorsDB) -> dict:
+    raw = db.get_setting("cloud_sync_pushed_hashes", "")
+    if not raw:
+        return {}
+    try:
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_pushed_hashes(db: LegacyDoorsDB, hashes: dict) -> None:
+    try:
+        db.set_setting("cloud_sync_pushed_hashes", json.dumps(hashes, ensure_ascii=False))
+    except Exception:
+        pass
 
 
 def apply_delta_response(db: LegacyDoorsDB, snap: dict) -> int:
@@ -8747,6 +9582,39 @@ def apply_delta_response(db: LegacyDoorsDB, snap: dict) -> int:
                 )
 
     # Merge trim BOM rules (jarjooba & covers set/meter — LWW, never wipe existing rows)
+    if isinstance(snap.get("lockTypeItems"), list) and len(snap.get("lockTypeItems") or []) > 0:
+        for lt in snap.get("lockTypeItems") or []:
+            if not isinstance(lt, dict):
+                continue
+            lid_s = str(lt.get("id") or "").strip()
+            lnm = str(lt.get("name") or "").strip()
+            if not lnm:
+                continue
+            if not lid_s:
+                lid_s = f"lock-{secrets.token_hex(4)}"
+            l_upd = str(lt.get("updatedAt") or "")
+            ex_l = db.cur.execute(
+                "SELECT id, COALESCE(updated_at,''), COALESCE(image_path,'') FROM lock_types WHERE sync_uid=? OR LOWER(TRIM(name))=LOWER(TRIM(?)) LIMIT 1",
+                (lid_s, lnm),
+            ).fetchone()
+            l_img = str(lt.get("imageData") or "")
+            l_qty = max(0.0, _to_float(lt.get("qty")))
+            l_min = max(0.0, _to_float(lt.get("minAlert")))
+            l_nt = str(lt.get("notes") or "")
+            if ex_l:
+                loc_l_upd = str(ex_l[1] or "")
+                if (not loc_l_upd) or (bool(l_upd) and l_upd >= loc_l_upd):
+                    db.cur.execute(
+                        "UPDATE lock_types SET name=?, qty=?, min_alert=?, image_path=?, notes=?, sync_uid=?, updated_at=? WHERE id=?",
+                        (lnm, l_qty, l_min, l_img or str(ex_l[2] or ""), l_nt, lid_s, l_upd or loc_l_upd or now_iso_utc(), ex_l[0]),
+                    )
+            else:
+                db.cur.execute(
+                    "INSERT INTO lock_types (name, qty, min_alert, image_path, notes, sync_uid, updated_at) VALUES (?,?,?,?,?,?,?)",
+                    (lnm, l_qty, l_min, l_img, l_nt, lid_s, l_upd or now_iso_utc()),
+                )
+        db._sync_lock_dropdown_from_catalog()
+
     if isinstance(snap.get("trimBomRules"), list) and len(snap.get("trimBomRules") or []) > 0:
         for tr in snap.get("trimBomRules") or []:
             if not isinstance(tr, dict):
@@ -8804,7 +9672,7 @@ def apply_delta_response(db: LegacyDoorsDB, snap: dict) -> int:
                 loc_ps_upd = str(ex_ps[1] or "")
                 if (not loc_ps_upd) or (bool(ps_upd) and ps_upd >= loc_ps_upd):
                     db.cur.execute(
-                        "UPDATE production_stock SET item_type=?, measure=?, color=?, model=?, qty=?, source_order_no=?, created_date=?, updated_at=? WHERE id=?",
+                        "UPDATE production_stock SET item_type=?, measure=?, color=?, model=?, qty=?, source_order_no=?, created_date=?, notes=?, updated_at=? WHERE id=?",
                         (
                             str(ps.get("itemType") or "باب"),
                             str(ps.get("measure") or ""),
@@ -8813,13 +9681,14 @@ def apply_delta_response(db: LegacyDoorsDB, snap: dict) -> int:
                             qty_ps,
                             str(ps.get("sourceOrderNo") or ""),
                             str(ps.get("createdDate") or str(date.today())),
+                            str(ps.get("notes") or ""),
                             ps_upd or loc_ps_upd or now_iso_utc(),
                             ex_ps[0],
                         ),
                     )
             else:
                 db.cur.execute(
-                    "INSERT INTO production_stock (item_type, measure, color, model, qty, source_order_no, created_date, sync_uid, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO production_stock (item_type, measure, color, model, qty, source_order_no, created_date, notes, sync_uid, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (
                         str(ps.get("itemType") or "باب"),
                         str(ps.get("measure") or ""),
@@ -8828,6 +9697,7 @@ def apply_delta_response(db: LegacyDoorsDB, snap: dict) -> int:
                         qty_ps,
                         str(ps.get("sourceOrderNo") or ""),
                         str(ps.get("createdDate") or str(date.today())),
+                        str(ps.get("notes") or ""),
                         pid,
                         ps_upd or now_iso_utc(),
                     ),
@@ -8941,6 +9811,18 @@ def apply_delta_response(db: LegacyDoorsDB, snap: dict) -> int:
             ).fetchone()
             if row_p and str(del_ts or "") > str(row_p[1] or ""):
                 db.cur.execute("DELETE FROM production_stock WHERE id=?", (row_p[0],))
+
+        for del_lid, del_ts in (merged_t.get("lockTypeItems") or {}).items():
+            row_l = db.cur.execute(
+                "SELECT id, name, COALESCE(updated_at,'') FROM lock_types WHERE sync_uid=? OR ('lock-row-' || id)=?",
+                (str(del_lid), str(del_lid)),
+            ).fetchone()
+            if row_l and str(row_l[1] or "").strip() != "بدون":
+                if str(del_ts or "") > str(row_l[2] or ""):
+                    db.cur.execute("DELETE FROM lock_types WHERE id=?", (row_l[0],))
+                    db._sync_lock_dropdown_from_catalog()
+                else:
+                    db.clear_tombstone("lockTypeItems", str(del_lid))
 
         for del_tid, del_ts in (merged_t.get("trimBomRules") or {}).items():
             row_t = db.cur.execute(
@@ -9307,6 +10189,27 @@ def _merge_snapshots(local: dict, remote: dict) -> dict:
         out_trim.append(t)
     out["trimBomRules"] = out_trim
 
+    # 6c. Merge Lock Types catalog (Tab 8)
+    lock_tombs = merged_tombs.get("lockTypeItems") or {}
+    lock_map: dict[str, dict] = {}
+    for src_l in (remote.get("lockTypeItems") or [], local.get("lockTypeItems") or []):
+        for lt in src_l:
+            if not isinstance(lt, dict) or not lt.get("id"):
+                continue
+            lid_s = str(lt["id"])
+            if lid_s not in lock_map or _ts(lt) >= _ts(lock_map[lid_s]):
+                lock_map[lid_s] = dict(lt)
+    out_locks: list[dict] = []
+    for lid_s, lt in lock_map.items():
+        del_ts = lock_tombs.get(lid_s, "")
+        l_ts = _ts(lt)
+        if del_ts and del_ts > l_ts and str(lt.get("name") or "").strip() != "بدون":
+            continue
+        if del_ts and l_ts >= del_ts:
+            lock_tombs.pop(lid_s, None)
+        out_locks.append(lt)
+    out["lockTypeItems"] = out_locks
+
     # 7. Merge dropdown lists by listsUpdatedAt
     loc_lists_ts = str(local.get("listsUpdatedAt") or "")
     rem_lists_ts = str(remote.get("listsUpdatedAt") or "")
@@ -9456,7 +10359,7 @@ class CloudSyncDialog(QDialog):
         super().__init__(parent)
         self.db = db
         self.did_pull = False
-        self.setWindowTitle("إعدادات المزامنة السحابية (Supabase / الموبايل)")
+        self.setWindowTitle("إعدادات المزامنة السحابية")
         self.resize(650, 460)
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
 
@@ -9467,7 +10370,7 @@ class CloudSyncDialog(QDialog):
         hdr = QLabel("إعدادات المزامنة التلقائية (أونلاين / أوفلاين)")
         hdr.setStyleSheet("font-size:16px; font-weight:700; color:#0F172A;")
         desc = QLabel(
-            "يربط حاسبة المدير بقاعدة Supabase المجانية وصفحة الموبايل (PWA). عند انقطاع الإنترنت يعمل البرنامج محلياً "
+            "يربط حاسبة المدير بخدمة المزامنة السحابية وتطبيق الموبايل. عند انقطاع الإنترنت يعمل البرنامج محلياً "
             "بشكل طبيعي وتتم مزامنة التغييرات بالطرفين تلقائياً فور عودة الاتصال."
         )
         desc.setWordWrap(True)
@@ -9498,7 +10401,7 @@ class CloudSyncDialog(QDialog):
         form.addRow("", self.chk_auto_sync)
         layout.addLayout(form)
 
-        self.lbl_status = QLabel("جلسة محفوظة جاهزة للمزامنة ✅" if saved_tok else "جاهز — أدخل رابط Supabase والمفتاح السري ثم اضغط مزامنة ذكية")
+        self.lbl_status = QLabel("جلسة محفوظة جاهزة للمزامنة ✅" if saved_tok else "جاهز — أدخل رابط الخادم السحابي والمفتاح السري ثم اضغط مزامنة ذكية")
         self.lbl_status.setWordWrap(True)
         self.lbl_status.setStyleSheet(
             "background:#F8FAFC; border:1px solid #CBD5E1; border-radius:8px; padding:10px; font-size:13px; color:#334155;"
@@ -9589,14 +10492,22 @@ class CloudSyncDialog(QDialog):
     def _delta_sync_cloud(self) -> None:
         try:
             token = self._ensure_token()
-            payload = build_delta_payload(self.db)
-            res = self._api_request("/api/sync/delta", "POST", payload, token=token)
+            full_payload = build_delta_payload(self.db)
+            base_url = self.db.get_setting("cloud_sync_url", "").strip()
+            if "supabase.co" in base_url:
+                send_payload = full_payload
+                changed_cnt = -1
+            else:
+                prev_hashes = _load_pushed_hashes(self.db)
+                send_payload, _, changed_cnt = build_incremental_delta_payload(full_payload, prev_hashes)
+            res = self._api_request("/api/sync/delta", "POST", send_payload, token=token)
             cnt = apply_delta_response(self.db, res)
+            _save_pushed_hashes(self.db, compute_payload_record_hashes(build_delta_payload(self.db)))
             self.db.set_setting("cloud_sync_last_hash", "")
             self.db.set_setting("cloud_sync_remote_ts", "")
             self.did_pull = True
-            backend = "Supabase المجاني" if res.get("storageBackend") == "supabase" else "سيرفر السحابة"
-            self.lbl_status.setText(f"✅ تمت المزامنة الذكية بنجاح ({cnt} طلب) عبر {backend}.")
+            mode_txt = "رفع شامل أول مرة" if changed_cnt < 0 else f"رفع المتغيّر فقط: {changed_cnt} سجل"
+            self.lbl_status.setText(f"✅ تمت المزامنة الذكية بنجاح ({cnt} طلب · {mode_txt}).")
             self.lbl_status.setStyleSheet(
                 "background:#ECFDF5; border:1px solid #A7F3D0; border-radius:8px; padding:10px; font-weight:700; color:#065F46;"
             )
@@ -9613,11 +10524,11 @@ class CloudSyncDialog(QDialog):
             token = self._ensure_token()
             snap = build_delta_payload(self.db)
             res = self._api_request("/api/sync/import", "POST", snap, token=token)
+            _save_pushed_hashes(self.db, compute_payload_record_hashes(snap))
             self.db.set_setting("cloud_sync_last_hash", "")
             self.db.set_setting("cloud_sync_remote_ts", "")
-            backend = "Supabase" if res.get("storageBackend") == "supabase" else "السيرفر"
             self.lbl_status.setText(
-                f"✅ تم رفع {res.get('ordersCount', len(snap['orders']))} طلب و {len(snap['productionStock'])} صنف مخزني إلى {backend} بنجاح."
+                f"✅ تم الرفع الشامل: {res.get('ordersCount', len(snap['orders']))} طلب و {len(snap['productionStock'])} صنف مخزني بنجاح."
             )
             self.lbl_status.setStyleSheet(
                 "background:#ECFDF5; border:1px solid #A7F3D0; border-radius:8px; padding:10px; font-weight:700; color:#065F46;"
@@ -9633,10 +10544,11 @@ class CloudSyncDialog(QDialog):
             token = self._ensure_token()
             snap = self._api_request("/api/sync/export", "GET", token=token)
             imported_cnt = apply_delta_response(self.db, snap)
+            _save_pushed_hashes(self.db, compute_payload_record_hashes(build_delta_payload(self.db)))
             self.db.set_setting("cloud_sync_last_hash", "")
             self.db.set_setting("cloud_sync_remote_ts", "")
             self.did_pull = True
-            self.lbl_status.setText(f"✅ تم جلب وتحديث {imported_cnt} طلب من الموبايل/السيرفر بنجاح.")
+            self.lbl_status.setText(f"✅ تم جلب وتحديث {imported_cnt} طلب بنجاح.")
             self.lbl_status.setStyleSheet(
                 "background:#ECFDF5; border:1px solid #A7F3D0; border-radius:8px; padding:10px; font-weight:700; color:#065F46;"
             )
@@ -9848,10 +10760,57 @@ class OrderEditorDialog(QDialog):
         g2d.addWidget(self._fl("عرض الجرجوبة"), 0, 2)
         g2d.addWidget(self.fields["jargouba_width"], 1, 2)
         g2d.addWidget(self._fl("نوع الكيلون"), 2, 0)
-        g2d.addWidget(self.fields["lock_type"], 3, 0, 1, 2)
+        lock_row_w = QHBoxLayout()
+        lock_row_w.setSpacing(6)
+        lock_row_w.addWidget(self.fields["lock_type"], 1)
+        self.lbl_lock_thumb = QLabel("")
+        self.lbl_lock_thumb.setFixedSize(34, 34)
+        self.lbl_lock_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_lock_thumb.setStyleSheet("background:#F8FAFC; border:1px solid #CBD5E1; border-radius:6px; font-size:10px; color:#64748B;")
+        self.lbl_lock_qty_badge = QLabel("")
+        self.lbl_lock_qty_badge.setStyleSheet("background:#F1F5F9; border:1px solid #CBD5E1; border-radius:6px; padding:4px 8px; font-size:11.5px; font-weight:700; color:#334155;")
+        lock_row_w.addWidget(self.lbl_lock_thumb)
+        lock_row_w.addWidget(self.lbl_lock_qty_badge)
+        g2d.addLayout(lock_row_w, 3, 0, 1, 2)
         g2d.addWidget(self._fl("المالية"), 2, 2)
         g2d.addWidget(self.fields["maliya"], 3, 2)
         bl.addLayout(g2d)
+
+        def _update_lock_preview(txt: str) -> None:
+            rec = self.db.find_lock_type_by_name(txt)
+            if not rec or str(rec[1] or "").strip() == "بدون":
+                self.lbl_lock_thumb.clear()
+                self.lbl_lock_thumb.setText("—")
+                self.lbl_lock_qty_badge.setText("بدون كيلون" if str(txt or "").strip() == "بدون" else "غير مسجل بالمخزن")
+                self.lbl_lock_qty_badge.setStyleSheet("background:#F1F5F9; border:1px solid #CBD5E1; border-radius:6px; padding:4px 8px; font-size:11.5px; font-weight:700; color:#64748B;")
+                return
+            _lid, _nm, l_qty, l_min, l_img, _nt, _su, _up = rec
+            pix = QPixmap()
+            s_img = str(l_img or "").strip()
+            if s_img.startswith("data:image/") and "," in s_img:
+                try:
+                    pix.loadFromData(base64.b64decode(s_img.split(",", 1)[1]))
+                except Exception:
+                    pass
+            elif s_img and os.path.exists(s_img):
+                pix.load(s_img)
+            if not pix.isNull():
+                self.lbl_lock_thumb.setPixmap(pix.scaled(30, 30, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+                self.lbl_lock_thumb.setText("")
+            else:
+                self.lbl_lock_thumb.clear()
+                self.lbl_lock_thumb.setText("🔑")
+            qf = _to_float(l_qty)
+            mf = _to_float(l_min)
+            if mf > 0 and qf <= mf:
+                self.lbl_lock_qty_badge.setText(f"متوفر: {qf:g} ⚠️")
+                self.lbl_lock_qty_badge.setStyleSheet("background:#FEF3C7; border:1px solid #F59E0B; border-radius:6px; padding:4px 8px; font-size:11.5px; font-weight:700; color:#92400E;")
+            else:
+                self.lbl_lock_qty_badge.setText(f"متوفر: {qf:g}")
+                self.lbl_lock_qty_badge.setStyleSheet("background:#ECFDF5; border:1px solid #6EE7B7; border-radius:6px; padding:4px 8px; font-size:11.5px; font-weight:700; color:#065F46;")
+
+        self.combos["lock_type"].currentTextChanged.connect(_update_lock_preview)
+        QTimer.singleShot(0, lambda: _update_lock_preview(self.combos["lock_type"].currentText()))
 
         self.lbl_wh_preview = QLabel("")
         self.lbl_wh_preview.setWordWrap(True)
@@ -10972,46 +11931,989 @@ class OrderEditorDialog(QDialog):
 
 ORDERS_TABLE_COLUMNS: list[tuple[str, str, int, bool]] = [
     # (key, header_label, default_width, locked_visible)
-    ("order_no", "رقم الطلب", 82, True),
-    ("customer", "العميل\nوالمحافظة", 190, False),
-    ("phone", "رقم الهاتف", 118, False),
-    ("specs", "المواصفات\n(قياس · موديل · لون)", 190, False),
-    ("doors", "الأبواب\nطلب / إنتاج / تسليم", 136, False),
-    ("jarjooba", "الجراجيب\nطلب / إنتاج / تسليم", 136, False),
-    ("covers", "الكفرات\nطلب / إنتاج / تسليم", 136, False),
-    ("dates", "التواريخ\nالطلب ← التسليم", 132, False),
-    ("status", "الحالة\nوالسراج", 162, False),
-    ("remaining", "المتبقي ($)", 108, False),
+    ("order_no", "رقم الطلب", 76, True),
+    ("customer", "العميل\nوالمحافظة", 180, False),
+    ("phone", "رقم الهاتف", 112, False),
+    ("specs", "المواصفات\n(قياس · موديل · لون)", 170, False),
+    # Stage group 1: الطلب
+    ("req_doors", "الطلب\nأبواب", 58, False),
+    ("req_jarjooba", "الطلب\nجراجيب", 60, False),
+    ("req_covers", "الطلب\nكفرات", 58, False),
+    # Stage group 2: التصنيع
+    ("prod_doors", "التصنيع\nأبواب", 58, False),
+    ("prod_jarjooba", "التصنيع\nجراجيب", 60, False),
+    ("prod_covers", "التصنيع\nكفرات", 58, False),
+    # Stage group 3: التسليم
+    ("deliv_doors", "التسليم\nأبواب", 58, False),
+    ("deliv_jarjooba", "التسليم\nجراجيب", 60, False),
+    ("deliv_covers", "التسليم\nكفرات", 58, False),
+    ("dates", "التواريخ\nالطلب ← التسليم", 118, False),
+    ("status", "الحالة\nوالسراج", 148, False),
+    ("remaining", "المتبقي ($)", 102, False),
 ]
+
+ORDERS_STATUS_COL_IDX = 14
+ORDERS_REM_COL_IDX = 15
+
+ORDERS_COL_GROUP_STYLE: dict[str, tuple[str, str, str, str]] = {
+    # col_key -> (header_bg, header_fg, header_border_bottom, cell_tint)
+    "req_doors": ("#EFF6FF", "#1E40AF", "#93C5FD", "#F8FBFF"),
+    "req_jarjooba": ("#EFF6FF", "#1E40AF", "#93C5FD", "#F8FBFF"),
+    "req_covers": ("#EFF6FF", "#1E40AF", "#93C5FD", "#F8FBFF"),
+    "prod_doors": ("#FFFBEB", "#92400E", "#FCD34D", "#FFFCF2"),
+    "prod_jarjooba": ("#FFFBEB", "#92400E", "#FCD34D", "#FFFCF2"),
+    "prod_covers": ("#FFFBEB", "#92400E", "#FCD34D", "#FFFCF2"),
+    "deliv_doors": ("#ECFDF5", "#065F46", "#6EE7B7", "#F4FDF8"),
+    "deliv_jarjooba": ("#ECFDF5", "#065F46", "#6EE7B7", "#F4FDF8"),
+    "deliv_covers": ("#ECFDF5", "#065F46", "#6EE7B7", "#F4FDF8"),
+}
+
+ORDERS_GROUP_DIVIDER_KEYS = {"req_doors", "prod_doors", "deliv_doors"}
+
+
+def _local_avatar_path(username: str) -> Path:
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "_", str(username or "user").strip().lower()) or "user"
+    folder = BASE_DIR / "local_avatars"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / f"{safe}.png"
+
+
+def _make_circular_pixmap(pix: QPixmap, size: int) -> QPixmap:
+    out = QPixmap(size, size)
+    out.fill(Qt.GlobalColor.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    from PyQt6.QtGui import QPainterPath
+    path = QPainterPath()
+    path.addEllipse(0.0, 0.0, float(size), float(size))
+    p.setClipPath(path)
+    scaled = pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+    x_off = (size - scaled.width()) // 2
+    y_off = (size - scaled.height()) // 2
+    p.drawPixmap(x_off, y_off, scaled)
+    p.end()
+    return out
+
+
+def _load_local_avatar_pixmap(username: str, display_name: str, size: int = 34) -> QPixmap:
+    p_file = _local_avatar_path(username)
+    if p_file.exists():
+        pix = QPixmap(str(p_file))
+        if not pix.isNull():
+            return _make_circular_pixmap(pix, size)
+    out = QPixmap(size, size)
+    out.fill(Qt.GlobalColor.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#0F766E"))
+    p.drawEllipse(0, 0, size, size)
+    initial = (str(display_name or username or "م").strip()[:1] or "م").upper()
+    f = p.font()
+    f.setBold(True)
+    f.setPixelSize(max(12, int(size * 0.45)))
+    p.setFont(f)
+    p.setPen(QColor("#FFFFFF"))
+    p.drawText(QRect(0, 0, size, size), Qt.AlignmentFlag.AlignCenter, initial)
+    p.end()
+    return out
+
+
+class _AvatarBadgeButton(QPushButton):
+    """Circular local user avatar with compact display name underneath."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__("", parent)
+        self._pix = QPixmap()
+        self._name = ""
+        self._hovered = False
+        self.setFixedSize(82, 52)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet("background:transparent; border:none;")
+
+    def set_user(self, username: str, display_name: str) -> None:
+        self._name = str(display_name or username or "").strip()
+        self._pix = _load_local_avatar_pixmap(username, self._name, 30)
+        self.update()
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self._hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#F1F5F9"))
+            painter.drawRoundedRect(self.rect().adjusted(2, 2, -2, -2), 8, 8)
+        cx = (self.width() - 30) // 2
+        if not self._pix.isNull():
+            painter.drawPixmap(cx, 3, self._pix)
+        painter.setPen(QColor("#0F172A"))
+        f = painter.font()
+        f.setBold(True)
+        f.setPixelSize(11)
+        painter.setFont(f)
+        lbl = self._name if len(self._name) <= 12 else self._name[:11] + "…"
+        painter.drawText(QRect(2, 34, self.width() - 4, 16), Qt.AlignmentFlag.AlignCenter, lbl)
+        painter.end()
+
+
+class _CompactDateFilterButton(QPushButton):
+    """Modern compact Arabic date picker popup with Days / Months / Years views and high-contrast controls."""
+
+    filterChanged = pyqtSignal()
+
+    _AR_MONTHS = (
+        "يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
+        "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر",
+    )
+    _AR_DAYS = ("سبت", "أحد", "إثن", "ثلا", "أرب", "خمي", "جمع")
+
+    def __init__(self, parent=None, placeholder: str = "التاريخ") -> None:
+        super().__init__(parent)
+        self._placeholder = placeholder
+        self._mode = ""  # "", "day", "month", "year"
+        self._value = ""
+        today = QDate.currentDate()
+        self._view_year = today.year()
+        self._view_month = today.month()
+        self._year_page_start = (today.year() // 12) * 12
+        self._active_view = "day"  # "day" | "month" | "year"
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumWidth(122)
+        self.setStyleSheet(
+            "QPushButton { background:#FFFFFF; border:1px solid #CBD5E1; border-radius:6px; padding:5px 10px; font-size:12.5px; font-weight:700; color:#0F172A; }"
+            "QPushButton:hover { border-color:#0F766E; color:#0F766E; }"
+        )
+        self._build_menu()
+        self._refresh_label()
+
+    def _build_menu(self) -> None:
+        self._menu = QMenu(self)
+        self._menu.setStyleSheet("QMenu { background:#FFFFFF; border:1px solid #CBD5E1; border-radius:10px; padding:0px; }")
+        box = QFrame()
+        box.setFixedWidth(320)
+        box.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        box.setStyleSheet("QFrame { background:#FFFFFF; border:none; border-radius:10px; }")
+        v = QVBoxLayout(box)
+        v.setContentsMargins(10, 10, 10, 10)
+        v.setSpacing(8)
+
+        # Top mode tabs: يوم | شهر | سنة | مسح
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(4)
+        self._btn_day = QPushButton("يوم")
+        self._btn_month = QPushButton("شهر")
+        self._btn_year = QPushButton("سنة")
+        self._btn_clr = QPushButton("مسح")
+        for b in (self._btn_day, self._btn_month, self._btn_year, self._btn_clr):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_clr.setStyleSheet(
+            "QPushButton { background:#FFF1F2; color:#BE123C; border:1px solid #FECDD3; border-radius:6px; padding:4px 10px; font-size:12px; font-weight:700; }"
+            "QPushButton:hover { background:#FFE4E6; }"
+        )
+        self._btn_day.clicked.connect(lambda: self._switch_view("day"))
+        self._btn_month.clicked.connect(lambda: self._switch_view("month"))
+        self._btn_year.clicked.connect(lambda: self._switch_view("year"))
+        self._btn_clr.clicked.connect(self.clear_filter_and_close)
+        mode_row.addWidget(self._btn_day)
+        mode_row.addWidget(self._btn_month)
+        mode_row.addWidget(self._btn_year)
+        mode_row.addStretch(1)
+        mode_row.addWidget(self._btn_clr)
+        v.addLayout(mode_row)
+
+        # High-contrast Navigation Header (white/slate surface, crisp dark #0F172A text — always visible)
+        nav_frame = QFrame()
+        nav_frame.setStyleSheet("QFrame { background:#F8FAFC; border:1px solid #E2E8F0; border-radius:8px; }")
+        nav = QHBoxLayout(nav_frame)
+        nav.setContentsMargins(6, 5, 6, 5)
+        nav.setSpacing(4)
+
+        nav_btn_css = (
+            "QPushButton { background:#FFFFFF; color:#0F172A; border:1px solid #CBD5E1; border-radius:6px; font-size:15px; font-weight:800; padding:0px; }"
+            "QPushButton:hover { background:#CCFBF1; color:#0F766E; border-color:#5EEAD4; }"
+        )
+        self._btn_prev = QPushButton("›")
+        self._btn_prev.setFixedSize(28, 28)
+        self._btn_prev.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_prev.setStyleSheet(nav_btn_css)
+        self._btn_prev.clicked.connect(self._go_prev)
+
+        self._btn_next = QPushButton("‹")
+        self._btn_next.setFixedSize(28, 28)
+        self._btn_next.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_next.setStyleSheet(nav_btn_css)
+        self._btn_next.clicked.connect(self._go_next)
+
+        self._btn_hdr_month = QPushButton()
+        self._btn_hdr_month.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_hdr_month.setMinimumHeight(28)
+        self._btn_hdr_month.setStyleSheet(
+            "QPushButton { background:#FFFFFF; color:#0F172A; border:1px solid #CBD5E1; border-radius:6px; padding:2px 10px; font-size:13px; font-weight:800; }"
+            "QPushButton:hover { background:#F0FDFA; color:#0F766E; border-color:#5EEAD4; }"
+        )
+        self._btn_hdr_month.clicked.connect(lambda: self._switch_view("month"))
+
+        year_box = QHBoxLayout()
+        year_box.setSpacing(2)
+        self._btn_hdr_year = QPushButton()
+        self._btn_hdr_year.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_hdr_year.setMinimumHeight(28)
+        self._btn_hdr_year.setMinimumWidth(64)
+        self._btn_hdr_year.setStyleSheet(
+            "QPushButton { background:#FFFFFF; color:#0F172A; border:1px solid #CBD5E1; border-radius:6px; padding:2px 8px; font-size:13px; font-weight:800; }"
+            "QPushButton:hover { background:#F0FDFA; color:#0F766E; border-color:#5EEAD4; }"
+        )
+        self._btn_hdr_year.clicked.connect(lambda: self._switch_view("year"))
+
+        yr_arrows = QVBoxLayout()
+        yr_arrows.setSpacing(1)
+        yr_arrow_css = (
+            "QPushButton { background:#FFFFFF; color:#0F172A; border:1px solid #CBD5E1; border-radius:3px; font-size:8px; font-weight:800; padding:0px; }"
+            "QPushButton:hover { background:#CCFBF1; color:#0F766E; border-color:#5EEAD4; }"
+        )
+        self._btn_yr_up = QPushButton("▲")
+        self._btn_yr_up.setFixedSize(18, 13)
+        self._btn_yr_up.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_yr_up.setStyleSheet(yr_arrow_css)
+        self._btn_yr_up.setToolTip("السنة التالية")
+        self._btn_yr_up.clicked.connect(lambda: self._step_year(1))
+
+        self._btn_yr_dn = QPushButton("▼")
+        self._btn_yr_dn.setFixedSize(18, 13)
+        self._btn_yr_dn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_yr_dn.setStyleSheet(yr_arrow_css)
+        self._btn_yr_dn.setToolTip("السنة السابقة")
+        self._btn_yr_dn.clicked.connect(lambda: self._step_year(-1))
+        yr_arrows.addWidget(self._btn_yr_up)
+        yr_arrows.addWidget(self._btn_yr_dn)
+
+        year_box.addWidget(self._btn_hdr_year)
+        year_box.addLayout(yr_arrows)
+
+        nav.addWidget(self._btn_prev)
+        nav.addStretch(1)
+        nav.addWidget(self._btn_hdr_month)
+        nav.addLayout(year_box)
+        nav.addStretch(1)
+        nav.addWidget(self._btn_next)
+        v.addWidget(nav_frame)
+
+        # Panel 1: Days Grid (7 columns x 6 rows + full Arabic weekday headers)
+        self._days_panel = QFrame()
+        self._days_panel.setStyleSheet("QFrame { background:#FFFFFF; border:none; }")
+        dg = QGridLayout(self._days_panel)
+        dg.setContentsMargins(0, 2, 0, 2)
+        dg.setSpacing(3)
+        for ci, dname in enumerate(self._AR_DAYS):
+            dl = QLabel(dname)
+            dl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            dl.setFixedHeight(22)
+            dl.setStyleSheet(
+                "QLabel { color:#475569; background:#F1F5F9; border-radius:4px; font-size:11.5px; font-weight:700; }"
+                if ci == 6
+                else "QLabel { color:#334155; background:transparent; font-size:11.5px; font-weight:700; }"
+            )
+            dg.addWidget(dl, 0, ci)
+        self._day_btns: list[QPushButton] = []
+        for idx in range(42):
+            dbtn = QPushButton("")
+            dbtn.setFixedSize(38, 30)
+            dbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+            dbtn.clicked.connect(lambda _=False, i=idx: self._on_day_cell_clicked(i))
+            self._day_btns.append(dbtn)
+            dg.addWidget(dbtn, 1 + idx // 7, idx % 7)
+        self._day_dates: list[QDate] = [QDate.currentDate()] * 42
+        v.addWidget(self._days_panel)
+
+        # Panel 2: Months Grid (3 columns x 4 rows)
+        self._months_panel = QFrame()
+        self._months_panel.setStyleSheet("QFrame { background:#FFFFFF; border:none; }")
+        mg = QGridLayout(self._months_panel)
+        mg.setContentsMargins(2, 6, 2, 6)
+        mg.setSpacing(6)
+        self._month_btns: list[QPushButton] = []
+        for m in range(1, 13):
+            mb = QPushButton(f"{self._AR_MONTHS[m - 1]} ({m})")
+            mb.setFixedHeight(40)
+            mb.setCursor(Qt.CursorShape.PointingHandCursor)
+            mb.clicked.connect(lambda _=False, mm=m: self._on_month_picked(mm))
+            self._month_btns.append(mb)
+            mg.addWidget(mb, (m - 1) // 3, (m - 1) % 3)
+        v.addWidget(self._months_panel)
+
+        # Panel 3: Years Grid (3 columns x 4 rows)
+        self._years_panel = QFrame()
+        self._years_panel.setStyleSheet("QFrame { background:#FFFFFF; border:none; }")
+        yg = QGridLayout(self._years_panel)
+        yg.setContentsMargins(2, 6, 2, 6)
+        yg.setSpacing(6)
+        self._year_btns: list[QPushButton] = []
+        for yi in range(12):
+            yb = QPushButton("")
+            yb.setFixedHeight(40)
+            yb.setCursor(Qt.CursorShape.PointingHandCursor)
+            yb.clicked.connect(lambda _=False, idx=yi: self._on_year_picked(idx))
+            self._year_btns.append(yb)
+            yg.addWidget(yb, yi // 3, yi % 3)
+        v.addWidget(self._years_panel)
+
+        # Footer quick buttons
+        foot = QHBoxLayout()
+        foot.setSpacing(6)
+        btn_today = QPushButton("اليوم")
+        btn_today.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_today.setStyleSheet(
+            "QPushButton { background:#F0FDFA; color:#0F766E; border:1px solid #99F6E4; border-radius:6px; padding:4px 12px; font-size:12px; font-weight:700; }"
+            "QPushButton:hover { background:#CCFBF1; }"
+        )
+        btn_today.clicked.connect(self._pick_today)
+        btn_this_mo = QPushButton("هذا الشهر")
+        btn_this_mo.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_this_mo.setStyleSheet(
+            "QPushButton { background:#F8FAFC; color:#0F172A; border:1px solid #CBD5E1; border-radius:6px; padding:4px 12px; font-size:12px; font-weight:700; }"
+            "QPushButton:hover { background:#E2E8F0; }"
+        )
+        btn_this_mo.clicked.connect(self._pick_current_month)
+        btn_this_yr = QPushButton("هذه السنة")
+        btn_this_yr.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_this_yr.setStyleSheet(
+            "QPushButton { background:#F8FAFC; color:#0F172A; border:1px solid #CBD5E1; border-radius:6px; padding:4px 12px; font-size:12px; font-weight:700; }"
+            "QPushButton:hover { background:#E2E8F0; }"
+        )
+        btn_this_yr.clicked.connect(self._pick_current_year)
+        foot.addWidget(btn_today)
+        foot.addWidget(btn_this_mo)
+        foot.addWidget(btn_this_yr)
+        v.addLayout(foot)
+
+        wa = QWidgetAction(self._menu)
+        wa.setDefaultWidget(box)
+        self._menu.addAction(wa)
+        self._menu.aboutToShow.connect(self._sync_view_from_value)
+        self.setMenu(self._menu)
+        self._render_calendar()
+
+    def _sync_view_from_value(self) -> None:
+        today = QDate.currentDate()
+        if self._mode == "day" and len(self._value) >= 10:
+            qd = QDate.fromString(self._value[:10], "yyyy-MM-dd")
+            if qd.isValid():
+                self._view_year, self._view_month = qd.year(), qd.month()
+        elif self._mode == "month" and len(self._value) >= 7:
+            parts = self._value.split("-")
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                self._view_year, self._view_month = int(parts[0]), max(1, min(12, int(parts[1])))
+        elif self._mode == "year" and self._value.isdigit():
+            self._view_year = int(self._value)
+        else:
+            self._view_year, self._view_month = today.year(), today.month()
+        self._year_page_start = (self._view_year // 12) * 12
+        self._switch_view("day")
+
+    def _switch_view(self, view: str) -> None:
+        self._active_view = view
+        self._days_panel.setVisible(view == "day")
+        self._months_panel.setVisible(view == "month")
+        self._years_panel.setVisible(view == "year")
+        active_css = (
+            "QPushButton { background:#0F766E; color:#FFFFFF; border:1px solid #0F766E; border-radius:6px; padding:4px 12px; font-size:12px; font-weight:700; }"
+        )
+        idle_css = (
+            "QPushButton { background:#F8FAFC; color:#0F172A; border:1px solid #CBD5E1; border-radius:6px; padding:4px 12px; font-size:12px; font-weight:700; }"
+            "QPushButton:hover { background:#E2E8F0; }"
+        )
+        self._btn_day.setStyleSheet(active_css if view == "day" else idle_css)
+        self._btn_month.setStyleSheet(active_css if view == "month" else idle_css)
+        self._btn_year.setStyleSheet(active_css if view == "year" else idle_css)
+        self._render_calendar()
+
+    def _step_year(self, delta: int) -> None:
+        self._view_year = max(1990, min(2100, self._view_year + delta))
+        self._year_page_start = (self._view_year // 12) * 12
+        self._render_calendar()
+
+    def _go_prev(self) -> None:
+        if self._active_view == "day":
+            self._view_month -= 1
+            if self._view_month < 1:
+                self._view_month = 12
+                self._view_year = max(1990, self._view_year - 1)
+        elif self._active_view == "month":
+            self._view_year = max(1990, self._view_year - 1)
+        else:
+            self._year_page_start = max(1990, self._year_page_start - 12)
+        self._render_calendar()
+
+    def _go_next(self) -> None:
+        if self._active_view == "day":
+            self._view_month += 1
+            if self._view_month > 12:
+                self._view_month = 1
+                self._view_year = min(2100, self._view_year + 1)
+        elif self._active_view == "month":
+            self._view_year = min(2100, self._view_year + 1)
+        else:
+            self._year_page_start = min(2088, self._year_page_start + 12)
+        self._render_calendar()
+
+    def _render_calendar(self) -> None:
+        self._btn_hdr_month.setText(f"{self._AR_MONTHS[self._view_month - 1]} ▾")
+        self._btn_hdr_year.setText(f"{self._view_year}")
+        self._btn_hdr_month.setVisible(self._active_view == "day")
+
+        today = QDate.currentDate()
+        selected_str = self._value if self._mode == "day" else ""
+
+        if self._active_view == "day":
+            first = QDate(self._view_year, self._view_month, 1)
+            # Saturday=0 ... Friday=6 (Qt: Mon=1..Sat=6, Sun=7)
+            offset = (first.dayOfWeek() + 1) % 7
+            start_qd = first.addDays(-offset)
+            for i in range(42):
+                qd = start_qd.addDays(i)
+                self._day_dates[i] = qd
+                btn = self._day_btns[i]
+                btn.setText(str(qd.day()))
+                in_mo = qd.month() == self._view_month
+                is_sel = selected_str and qd.toString("yyyy-MM-dd") == selected_str
+                is_today = qd == today
+                if is_sel:
+                    btn.setStyleSheet(
+                        "QPushButton { background:#0F766E; color:#FFFFFF; border:1px solid #0F766E; border-radius:6px; font-size:12.5px; font-weight:800; }"
+                    )
+                elif is_today:
+                    btn.setStyleSheet(
+                        "QPushButton { background:#CCFBF1; color:#0F766E; border:1px solid #14B8A6; border-radius:6px; font-size:12.5px; font-weight:800; }"
+                        "QPushButton:hover { background:#99F6E4; }"
+                    )
+                elif in_mo:
+                    btn.setStyleSheet(
+                        "QPushButton { background:#FFFFFF; color:#0F172A; border:1px solid transparent; border-radius:6px; font-size:12.5px; font-weight:700; }"
+                        "QPushButton:hover { background:#F1F5F9; border-color:#CBD5E1; }"
+                    )
+                else:
+                    btn.setStyleSheet(
+                        "QPushButton { background:#FFFFFF; color:#94A3B8; border:1px solid transparent; border-radius:6px; font-size:11.5px; font-weight:600; }"
+                        "QPushButton:hover { background:#F8FAFC; color:#475569; }"
+                    )
+        elif self._active_view == "month":
+            sel_mo = f"{self._view_year:04d}-"
+            for m in range(1, 13):
+                mb = self._month_btns[m - 1]
+                is_sel = self._mode == "month" and self._value == f"{sel_mo}{m:02d}"
+                is_cur = self._view_year == today.year() and m == today.month()
+                if is_sel:
+                    mb.setStyleSheet(
+                        "QPushButton { background:#0F766E; color:#FFFFFF; border:1px solid #0F766E; border-radius:8px; font-size:12.5px; font-weight:800; }"
+                    )
+                elif is_cur:
+                    mb.setStyleSheet(
+                        "QPushButton { background:#CCFBF1; color:#0F766E; border:1px solid #14B8A6; border-radius:8px; font-size:12.5px; font-weight:800; }"
+                        "QPushButton:hover { background:#99F6E4; }"
+                    )
+                else:
+                    mb.setStyleSheet(
+                        "QPushButton { background:#F8FAFC; color:#0F172A; border:1px solid #E2E8F0; border-radius:8px; font-size:12.5px; font-weight:700; }"
+                        "QPushButton:hover { background:#F0FDFA; color:#0F766E; border-color:#5EEAD4; }"
+                    )
+        else:
+            for yi in range(12):
+                yr = self._year_page_start + yi
+                yb = self._year_btns[yi]
+                yb.setText(str(yr))
+                is_sel = self._mode == "year" and self._value == str(yr)
+                is_cur = yr == today.year()
+                if is_sel:
+                    yb.setStyleSheet(
+                        "QPushButton { background:#0F766E; color:#FFFFFF; border:1px solid #0F766E; border-radius:8px; font-size:13.5px; font-weight:800; }"
+                    )
+                elif is_cur:
+                    yb.setStyleSheet(
+                        "QPushButton { background:#CCFBF1; color:#0F766E; border:1px solid #14B8A6; border-radius:8px; font-size:13.5px; font-weight:800; }"
+                        "QPushButton:hover { background:#99F6E4; }"
+                    )
+                else:
+                    yb.setStyleSheet(
+                        "QPushButton { background:#F8FAFC; color:#0F172A; border:1px solid #E2E8F0; border-radius:8px; font-size:13.5px; font-weight:700; }"
+                        "QPushButton:hover { background:#F0FDFA; color:#0F766E; border-color:#5EEAD4; }"
+                    )
+
+    def _on_day_cell_clicked(self, idx: int) -> None:
+        qd = self._day_dates[idx]
+        self._mode = "day"
+        self._value = qd.toString("yyyy-MM-dd")
+        self._view_year, self._view_month = qd.year(), qd.month()
+        self._refresh_label()
+        self._menu.close()
+        self.filterChanged.emit()
+
+    def _on_month_picked(self, m: int) -> None:
+        self._view_month = m
+        self._mode = "month"
+        self._value = f"{self._view_year:04d}-{m:02d}"
+        self._refresh_label()
+        self._menu.close()
+        self.filterChanged.emit()
+
+    def _on_year_picked(self, idx: int) -> None:
+        yr = self._year_page_start + idx
+        self._view_year = yr
+        self._mode = "year"
+        self._value = f"{yr:04d}"
+        self._refresh_label()
+        self._menu.close()
+        self.filterChanged.emit()
+
+    def _pick_today(self) -> None:
+        qd = QDate.currentDate()
+        self._mode = "day"
+        self._value = qd.toString("yyyy-MM-dd")
+        self._view_year, self._view_month = qd.year(), qd.month()
+        self._refresh_label()
+        self._menu.close()
+        self.filterChanged.emit()
+
+    def _pick_current_month(self) -> None:
+        qd = QDate.currentDate()
+        self._mode = "month"
+        self._value = f"{qd.year():04d}-{qd.month():02d}"
+        self._view_year, self._view_month = qd.year(), qd.month()
+        self._refresh_label()
+        self._menu.close()
+        self.filterChanged.emit()
+
+    def _pick_current_year(self) -> None:
+        qd = QDate.currentDate()
+        self._mode = "year"
+        self._value = f"{qd.year():04d}"
+        self._view_year = qd.year()
+        self._refresh_label()
+        self._menu.close()
+        self.filterChanged.emit()
+
+    def set_filter(self, mode: str, value: str) -> None:
+        self._mode = str(mode or "")
+        self._value = str(value or "").strip()
+        self._refresh_label()
+        self.filterChanged.emit()
+
+    def clear_filter(self) -> None:
+        self._mode = ""
+        self._value = ""
+        self._refresh_label()
+
+    def clear_filter_and_close(self) -> None:
+        self.clear_filter()
+        self._menu.close()
+        self.filterChanged.emit()
+
+    def get_parts(self) -> tuple[str, str, str]:
+        if self._mode == "day":
+            return (self._value, "", "")
+        if self._mode == "month":
+            return ("", self._value, "")
+        if self._mode == "year":
+            return ("", "", self._value)
+        return ("", "", "")
+
+    def _refresh_label(self) -> None:
+        if self._value:
+            self.setText(f"📅 {self._value} ▾")
+            self.setStyleSheet(
+                "QPushButton { background:#F0FDFA; border:1px solid #5EEAD4; border-radius:6px; padding:5px 10px; font-size:12.5px; font-weight:800; color:#0F766E; }"
+                "QPushButton:hover { border-color:#0F766E; }"
+            )
+        else:
+            self.setText(f"📅 {self._placeholder} ▾")
+            self.setStyleSheet(
+                "QPushButton { background:#FFFFFF; border:1px solid #CBD5E1; border-radius:6px; padding:5px 10px; font-size:12.5px; font-weight:700; color:#0F172A; }"
+                "QPushButton:hover { border-color:#0F766E; color:#0F766E; }"
+            )
+
+
+class _UserProfileDialog(QDialog):
+    """Self-service profile dialog: local-only avatar, editable display name, read-only username, password change."""
+
+    def __init__(self, db: LegacyDoorsDB, current_user: dict, parent=None) -> None:
+        super().__init__(parent)
+        self.db = db
+        self.current_user = dict(current_user)
+        self.saved = False
+        self.setWindowTitle("حسابي — تعديل الاسم والصورة وكلمة المرور")
+        self.resize(440, 440)
+        self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(18, 18, 18, 18)
+        v.setSpacing(12)
+
+        av_row = QHBoxLayout()
+        av_row.setSpacing(12)
+        self.lbl_av = QLabel()
+        self.lbl_av.setFixedSize(64, 64)
+        self.lbl_av.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        av_row.addWidget(self.lbl_av)
+
+        av_btns = QVBoxLayout()
+        av_btns.setSpacing(6)
+        btn_pick = QPushButton("اختيار صورة (محلية على هذا الجهاز)")
+        btn_pick.clicked.connect(self._pick_avatar)
+        btn_rm = QPushButton("إزالة الصورة")
+        btn_rm.clicked.connect(self._remove_avatar)
+        av_btns.addWidget(btn_pick)
+        av_btns.addWidget(btn_rm)
+        av_row.addLayout(av_btns, 1)
+        v.addLayout(av_row)
+
+        fl = QFormLayout()
+        fl.setSpacing(10)
+        self.ed_user = QLineEdit(str(self.current_user.get("username") or ""))
+        self.ed_user.setReadOnly(True)
+        self.ed_user.setStyleSheet("background:#F1F5F9; color:#475569;")
+        self.ed_full = QLineEdit(str(self.current_user.get("full_name") or ""))
+        self.ed_cur_pw = QLineEdit()
+        self.ed_cur_pw.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_cur_pw.setPlaceholderText("مطلوبة فقط عند تغيير كلمة المرور")
+        self.ed_new_pw = QLineEdit()
+        self.ed_new_pw.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_new_pw.setPlaceholderText("4 أحرف على الأقل (اختياري)")
+        self.ed_new_pw2 = QLineEdit()
+        self.ed_new_pw2.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_new_pw2.setPlaceholderText("تأكيد كلمة المرور الجديدة")
+        fl.addRow("اسم الدخول (للمدير فقط):", self.ed_user)
+        fl.addRow("الاسم الظاهر:", self.ed_full)
+        fl.addRow("كلمة المرور الحالية:", self.ed_cur_pw)
+        fl.addRow("كلمة المرور الجديدة:", self.ed_new_pw)
+        fl.addRow("تأكيد الجديدة:", self.ed_new_pw2)
+        v.addLayout(fl)
+
+        note = QLabel("ملاحظة: الصورة تُحفظ على هذا الجهاز فقط ولا تُرفع للسيرفر.")
+        note.setStyleSheet("font-size:11.5px; color:#64748B;")
+        v.addWidget(note)
+
+        btns = QHBoxLayout()
+        btn_save = QPushButton("حفظ التعديلات")
+        btn_save.setObjectName("PrimaryBtn")
+        btn_save.clicked.connect(self._save)
+        btn_cancel = QPushButton("إلغاء")
+        btn_cancel.clicked.connect(self.reject)
+        btns.addStretch(1)
+        btns.addWidget(btn_cancel)
+        btns.addWidget(btn_save)
+        v.addLayout(btns)
+        self._refresh_avatar()
+
+    def _refresh_avatar(self) -> None:
+        pix = _load_local_avatar_pixmap(
+            str(self.current_user.get("username") or ""),
+            self.ed_full.text().strip() or str(self.current_user.get("username") or ""),
+            62,
+        )
+        self.lbl_av.setPixmap(pix)
+
+    def _pick_avatar(self) -> None:
+        fp, _ = QFileDialog.getOpenFileName(
+            self, "اختيار صورة المستخدم", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp)"
+        )
+        if not fp:
+            return
+        pix = QPixmap(fp)
+        if pix.isNull():
+            QMessageBox.warning(self, "صورة", "تعذّر فتح ملف الصورة المختار.")
+            return
+        circ = _make_circular_pixmap(pix, 128)
+        circ.save(str(_local_avatar_path(str(self.current_user.get("username") or ""))), "PNG")
+        self._refresh_avatar()
+
+    def _remove_avatar(self) -> None:
+        p = _local_avatar_path(str(self.current_user.get("username") or ""))
+        if p.exists():
+            try:
+                p.unlink()
+            except Exception:
+                pass
+        self._refresh_avatar()
+
+    def _save(self) -> None:
+        npw = self.ed_new_pw.text()
+        npw2 = self.ed_new_pw2.text()
+        if npw and npw != npw2:
+            QMessageBox.warning(self, "تنبيه", "كلمتا المرور الجديدتان غير متطابقتين.")
+            return
+        uid = _to_int(self.current_user.get("id"))
+        new_fn = self.ed_full.text().strip() or str(self.current_user.get("username") or "")
+        ok, msg = self.db.update_own_profile(uid, new_fn, self.ed_cur_pw.text(), npw)
+        if not ok:
+            QMessageBox.warning(self, "تنبيه", msg)
+            return
+        self.current_user["full_name"] = new_fn
+        self.saved = True
+        QMessageBox.information(self, "تم", msg)
+        self.accept()
+
+
+class _StageHeaderView(QHeaderView):
+    """Paints stage-tinted column headers (الطلب blue, التصنيع amber, التسليم emerald)."""
+
+    def __init__(self, orientation, parent=None) -> None:
+        super().__init__(orientation, parent)
+
+    def paintSection(self, painter: QPainter, rect: QRect, logical_index: int) -> None:
+        if not (0 <= logical_index < len(ORDERS_TABLE_COLUMNS)):
+            super().paintSection(painter, rect, logical_index)
+            return
+        ck, label, _dw, _lk = ORDERS_TABLE_COLUMNS[logical_index]
+        g_style = ORDERS_COL_GROUP_STYLE.get(ck)
+        painter.save()
+        if g_style:
+            hbg, hfg, hbd, _ct = g_style
+            painter.fillRect(rect, QColor(hbg))
+            painter.setPen(QPen(QColor("#E2E8F0"), 1))
+            painter.drawLine(rect.left(), rect.top(), rect.left(), rect.bottom())
+            if ck in ORDERS_GROUP_DIVIDER_KEYS:
+                painter.setPen(QPen(QColor(hbd), 2))
+                painter.drawLine(rect.right(), rect.top(), rect.right(), rect.bottom())
+            painter.setPen(QPen(QColor(hbd), 2))
+            painter.drawLine(rect.left(), rect.bottom() - 1, rect.right(), rect.bottom() - 1)
+            parts = label.split("\n")
+            if len(parts) == 2:
+                f_top = painter.font()
+                f_top.setPixelSize(11)
+                f_top.setBold(True)
+                painter.setFont(f_top)
+                painter.setPen(QColor(hfg))
+                painter.drawText(QRect(rect.left() + 2, rect.top() + 3, rect.width() - 4, 18), Qt.AlignmentFlag.AlignCenter, parts[0])
+                f_sub = painter.font()
+                f_sub.setPixelSize(12)
+                f_sub.setBold(True)
+                painter.setFont(f_sub)
+                painter.setPen(QColor("#0F172A"))
+                painter.drawText(QRect(rect.left() + 2, rect.top() + 21, rect.width() - 4, rect.height() - 24), Qt.AlignmentFlag.AlignCenter, parts[1])
+            else:
+                painter.setPen(QColor(hfg))
+                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
+        else:
+            painter.fillRect(rect, QColor("#F1F5F9"))
+            painter.setPen(QPen(QColor("#E2E8F0"), 1))
+            painter.drawLine(rect.left(), rect.top(), rect.left(), rect.bottom())
+            painter.setPen(QPen(QColor("#CBD5E1"), 1))
+            painter.drawLine(rect.left(), rect.bottom(), rect.right(), rect.bottom())
+            f_h = painter.font()
+            f_h.setPixelSize(12)
+            f_h.setBold(True)
+            painter.setFont(f_h)
+            painter.setPen(QColor("#0F172A"))
+            painter.drawText(rect.adjusted(4, 2, -4, -2), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, label)
+        painter.restore()
+
+
+class _DonutGaugeWidget(QWidget):
+    """Lightweight anti-aliased donut progress ring with centered numeric readout."""
+
+    def __init__(self, parent=None, size: int = 52) -> None:
+        super().__init__(parent)
+        self.setFixedSize(size, size)
+        self._ratio = 0.0
+        self._value_text = "0"
+        self._accent = QColor("#0F766E")
+        self._track = QColor("#E2E8F0")
+
+    def set_data(self, ratio: float, value_text: str, accent_hex: str, track_hex: str = "#E2E8F0") -> None:
+        self._ratio = max(0.0, min(1.0, float(ratio or 0.0)))
+        self._value_text = str(value_text or "0")
+        self._accent = QColor(accent_hex)
+        self._track = QColor(track_hex)
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        stroke = 5.5
+        pad = stroke / 2.0 + 1.5
+        rf = QRectF(pad, pad, self.width() - pad * 2, self.height() - pad * 2)
+
+        track_pen = QPen(self._track, stroke)
+        track_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(track_pen)
+        painter.drawEllipse(rf)
+
+        if self._ratio > 0.001:
+            arc_pen = QPen(self._accent, stroke)
+            arc_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(arc_pen)
+            span_angle = int(round(-self._ratio * 360.0 * 16.0))
+            painter.drawArc(rf, 90 * 16, span_angle)
+
+        f_val = painter.font()
+        f_val.setBold(True)
+        txt_len = len(self._value_text)
+        f_val.setPixelSize(14 if txt_len <= 3 else (12 if txt_len <= 4 else 11))
+        painter.setFont(f_val)
+        painter.setPen(self._accent if self._ratio >= 0.01 else QColor("#334155"))
+        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._value_text)
+        painter.end()
+
+
+class _DonutKpiCard(QFrame):
+    """Compact clickable KPI card pairing a donut gauge on the right with clear labels."""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, title: str, accent: str, track: str = "#E2E8F0", show_big_value: bool = False, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("KpiCard")
+        self.setFixedHeight(68)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._accent = accent
+        self._track = track
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 6, 12, 6)
+        lay.setSpacing(10)
+
+        self.gauge = _DonutGaugeWidget(self, size=52)
+        lay.addWidget(self.gauge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(1)
+        text_col.setContentsMargins(0, 0, 0, 0)
+
+        self.lbl_title = QLabel(title)
+        self.lbl_title.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignAbsolute | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_title.setStyleSheet("font-size:12.5px; color:#0F172A; font-weight:800; background:transparent; border:none;")
+        text_col.addWidget(self.lbl_title)
+
+        self.lbl_big: Optional[QLabel] = None
+        if show_big_value:
+            self.lbl_big = QLabel("$0.00")
+            self.lbl_big.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
+            self.lbl_big.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignAbsolute | Qt.AlignmentFlag.AlignVCenter)
+            self.lbl_big.setStyleSheet("font-size:14.5px; color:#0F172A; font-weight:800; background:transparent; border:none;")
+            text_col.addWidget(self.lbl_big)
+
+        self.lbl_sub = QLabel("")
+        self.lbl_sub.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignAbsolute | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_sub.setStyleSheet("font-size:11px; color:#64748B; font-weight:600; background:transparent; border:none;")
+        text_col.addWidget(self.lbl_sub)
+
+        lay.addLayout(text_col, 1)
+
+    def set_metrics(self, ratio: float, ring_text: str, sub_text: str, big_text: str = "") -> None:
+        self.gauge.set_data(ratio, ring_text, self._accent, self._track)
+        self.lbl_sub.setText(sub_text)
+        if self.lbl_big is not None and big_text:
+            self.lbl_big.setText(big_text)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+
+class _RotatedDrawerHandle(QPushButton):
+    """AutoCAD-style vertical drawer tab with properly joined, rotated Arabic text."""
+
+    def __init__(self, label: str = "التنقل السريع", parent=None) -> None:
+        super().__init__("", parent)
+        self._label = label
+        self._hovered = False
+        self.setObjectName("AutoDrawerHandle")
+        self.setFixedSize(32, 162)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        bg = QColor("#115E59") if self._hovered else QColor("#0F766E")
+        w, h = self.width(), self.height()
+        r = 10
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(bg)
+        # Rounded right side, flat left edge flush against the window border
+        painter.drawRoundedRect(QRect(-r, 0, w + r, h), r, r)
+
+        # Draw hamburger icon near the bottom
+        bar_pen = QPen(QColor("#FFFFFF"), 2.0)
+        bar_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(bar_pen)
+        ix_l, ix_r = 9, w - 9
+        iy_base = h - 24
+        for dy in (0, 5, 10):
+            painter.drawLine(ix_l, iy_base + dy, ix_r, iy_base + dy)
+
+        # Draw rotated connected Arabic text in the upper area
+        painter.save()
+        text_center_y = (h - 32) / 2.0
+        painter.translate(w / 2.0, text_center_y)
+        painter.rotate(-90)
+        f = painter.font()
+        f.setBold(True)
+        f.setPixelSize(13)
+        painter.setFont(f)
+        painter.setPen(QColor("#FFFFFF"))
+        painter.drawText(QRectF(-text_center_y + 4, -w / 2.0, (text_center_y - 4) * 2.0, w), Qt.AlignmentFlag.AlignCenter, self._label)
+        painter.restore()
+        painter.end()
 
 
 class _OrderTableDelegate(QStyledItemDelegate):
-    """Draws a crisp 3-color leading edge stripe and thin production progress bars."""
+    """Draws a crisp 3-color leading edge stripe, subtle stage column tints, and stage dividers."""
 
     ROLE_STRIPE = int(Qt.ItemDataRole.UserRole) + 1
     ROLE_PROG = int(Qt.ItemDataRole.UserRole) + 2
     ROLE_BG = int(Qt.ItemDataRole.UserRole) + 3
 
     def paint(self, painter: QPainter, option, index) -> None:
-        is_sel = bool(option.state & QStyle.StateFlag.State_Selected)
+        opt = QStyleOptionViewItem(option)
+        opt.state &= ~QStyle.StateFlag.State_HasFocus
+        is_sel = bool(opt.state & QStyle.StateFlag.State_Selected)
         bg_hex = index.data(self.ROLE_BG)
-        if not is_sel and bg_hex:
+        if is_sel:
             painter.save()
-            painter.fillRect(option.rect, QColor(str(bg_hex)))
+            painter.fillRect(opt.rect, QColor("#CCFBF1"))
             painter.restore()
-        elif is_sel:
+        elif bg_hex:
             painter.save()
-            painter.fillRect(option.rect, QColor("#CCFBF1"))
+            painter.fillRect(opt.rect, QColor(str(bg_hex)))
             painter.restore()
-        super().paint(painter, option, index)
+        super().paint(painter, opt, index)
         view = self.parent()
         stripe_hex = index.data(self.ROLE_STRIPE)
-        prog = index.data(self.ROLE_PROG)
 
         painter.save()
-        rect = option.rect
+        rect = opt.rect
 
-        # Draw 4px status stripe on the leading (right in RTL, left in LTR) visible column
+        # Stage group vertical divider between الطلب | التصنيع | التسليم
+        col_idx = index.column()
+        if 0 <= col_idx < len(ORDERS_TABLE_COLUMNS):
+            ck = ORDERS_TABLE_COLUMNS[col_idx][0]
+            if ck in ORDERS_GROUP_DIVIDER_KEYS:
+                g_style = ORDERS_COL_GROUP_STYLE.get(ck)
+                div_col = QColor(g_style[2]) if g_style else QColor("#CBD5E1")
+                painter.setPen(QPen(div_col, 2))
+                painter.drawLine(rect.right(), rect.top(), rect.right(), rect.bottom())
+
+        # Draw 4px status stripe on the leading (right in RTL) visible column
         if stripe_hex and view is not None and hasattr(view, "horizontalHeader"):
             hdr = view.horizontalHeader()
             first_vis = None
@@ -11020,32 +12922,11 @@ class _OrderTableDelegate(QStyledItemDelegate):
                 if not hdr.isSectionHidden(l_idx):
                     first_vis = l_idx
                     break
-            if first_vis is not None and index.column() == first_vis:
+            if first_vis is not None and col_idx == first_vis:
                 painter.fillRect(
                     QRect(rect.right() - 4, rect.top() + 2, 4, max(0, rect.height() - 4)),
                     QColor(str(stripe_hex)),
                 )
-
-        # Draw subtle 3px progress bar at the bottom of door/jarjooba/covers cells
-        if isinstance(prog, tuple) and len(prog) == 3:
-            ordered, produced, delivered = prog
-            denom = max(int(ordered or 0), int(produced or 0), int(delivered or 0))
-            if denom > 0:
-                pad_x = 8
-                bar_h = 3
-                bar_w = max(0, rect.width() - pad_x * 2)
-                bar_y = rect.bottom() - bar_h - 3
-                bar_x = rect.left() + pad_x
-                painter.fillRect(QRect(bar_x, bar_y, bar_w, bar_h), QColor("#E2E8F0"))
-                p_ratio = min(1.0, max(0.0, float(produced or 0) / float(denom)))
-                d_ratio = min(1.0, max(0.0, float(delivered or 0) / float(denom)))
-                if p_ratio > 0:
-                    pw = int(round(bar_w * p_ratio))
-                    p_col = QColor("#059669") if (ordered > 0 and produced >= ordered) else QColor("#0F766E")
-                    painter.fillRect(QRect(bar_x + bar_w - pw, bar_y, pw, bar_h), p_col)
-                if d_ratio > 0:
-                    dw = int(round(bar_w * d_ratio))
-                    painter.fillRect(QRect(bar_x + bar_w - dw, bar_y, dw, bar_h), QColor("#047857"))
         painter.restore()
 
 
@@ -11100,19 +12981,17 @@ class MainWindow(QMainWindow):
     def _update_sync_badge(self, state: str, label: str) -> None:
         if not hasattr(self, "lbl_sync_status"):
             return
-        self.lbl_sync_status.setText(label)
+        self.lbl_sync_status.setText("")
+        self.lbl_sync_status.setFixedSize(12, 12)
         if state == "online":
-            self.lbl_sync_status.setStyleSheet(
-                "background:#ECFDF5; border:1px solid #6EE7B7; border-radius:6px; padding:4px 8px; font-size:11.5px; font-weight:700; color:#065F46;"
-            )
+            self.lbl_sync_status.setStyleSheet("background:#10B981; border:2px solid #A7F3D0; border-radius:6px;")
+            self.lbl_sync_status.setToolTip("متصل ومتزامن")
         elif state == "syncing":
-            self.lbl_sync_status.setStyleSheet(
-                "background:#EFF6FF; border:1px solid #93C5FD; border-radius:6px; padding:4px 8px; font-size:11.5px; font-weight:700; color:#1D4ED8;"
-            )
+            self.lbl_sync_status.setStyleSheet("background:#3B82F6; border:2px solid #BFDBFE; border-radius:6px;")
+            self.lbl_sync_status.setToolTip("جاري المزامنة...")
         else:
-            self.lbl_sync_status.setStyleSheet(
-                "background:#FFFBEB; border:1px solid #FDE68A; border-radius:6px; padding:4px 8px; font-size:11.5px; font-weight:700; color:#92400E;"
-            )
+            self.lbl_sync_status.setStyleSheet("background:#94A3B8; border:2px solid #E2E8F0; border-radius:6px;")
+            self.lbl_sync_status.setToolTip(label or "غير متصل / أوفلاين")
 
     def _schedule_auto_sync(self) -> None:
         if self.db.get_setting("cloud_sync_token", "") and self.db.get_setting("cloud_sync_auto", "1") == "1":
@@ -11130,26 +13009,34 @@ class MainWindow(QMainWindow):
             return
         self._update_sync_badge("syncing", "جاري المزامنة...")
         try:
-            payload = build_delta_payload(self.db)
+            full_payload = build_delta_payload(self.db)
         except Exception:
             self._update_sync_badge("offline", "أوفلاين ⏸")
             return
+        changed_cnt = -1
+        if "supabase.co" in url:
+            send_payload = full_payload
+        else:
+            prev_hashes = _load_pushed_hashes(self.db)
+            send_payload, _, changed_cnt = build_incremental_delta_payload(full_payload, prev_hashes)
         last_remote_ts = self.db.get_setting("cloud_sync_remote_ts", "")
         last_local_hash = self.db.get_setting("cloud_sync_last_hash", "")
         self._sync_worker = CloudAutoSyncWorker(
             url,
             tok,
-            payload,
+            send_payload,
             self,
             last_remote_ts=last_remote_ts,
             last_local_hash=last_local_hash,
         )
         self._sync_worker.sync_finished.connect(
-            lambda ok, body, err: self._on_delta_sync_done(ok, body, err, silent)
+            lambda ok, body, err: self._on_delta_sync_done(ok, body, err, silent, changed_cnt)
         )
         self._sync_worker.start()
 
-    def _on_delta_sync_done(self, ok: bool, body: dict, err: str, silent: bool) -> None:
+    def _on_delta_sync_done(
+        self, ok: bool, body: dict, err: str, silent: bool, changed_cnt: int = -1
+    ) -> None:
         if ok:
             try:
                 rem_ts = str(body.get("_remoteTs") or "")
@@ -11164,7 +13051,9 @@ class MainWindow(QMainWindow):
                         self.db.set_setting("cloud_sync_last_hash", str(body.get("_localHash")))
                 elif body.get("_remoteChanged", True):
                     apply_delta_response(self.db, body)
-                    self.db.set_setting("cloud_sync_last_hash", _payload_hash(build_delta_payload(self.db)))
+                    rebuilt = build_delta_payload(self.db)
+                    self.db.set_setting("cloud_sync_last_hash", _payload_hash(rebuilt))
+                    _save_pushed_hashes(self.db, compute_payload_record_hashes(rebuilt))
                     changed = True
                 else:
                     if body.get("_mergedHash"):
@@ -11172,10 +13061,14 @@ class MainWindow(QMainWindow):
                 if changed or not silent:
                     self.refresh()
                     self.refresh_warehouse_badge()
-                backend_lbl = "Supabase ✅" if body.get("storageBackend") == "supabase" else "أونلاين ✅"
-                self._update_sync_badge("online", backend_lbl)
+                self._update_sync_badge("online", "متصل ومتزامن")
                 if not silent:
-                    QMessageBox.information(self, "المزامنة", f"تمت المزامنة الذكية مع السحابة بنجاح ({backend_lbl}).")
+                    mode_lbl = (
+                        "رفع شامل أول مرة"
+                        if changed_cnt < 0
+                        else f"تم رفع المتغيّر فقط ({changed_cnt} سجل)"
+                    )
+                    QMessageBox.information(self, "المزامنة", f"تمت المزامنة الذكية بنجاح.\n{mode_lbl}")
             except Exception as e:
                 self._update_sync_badge("offline", "أوفلاين ⏸")
                 if not silent:
@@ -11198,18 +13091,19 @@ class MainWindow(QMainWindow):
 
     def _build_ui(self) -> None:
         central = QWidget()
+        self._central_widget = central
         self.setCentralWidget(central)
         root_layout = QVBoxLayout(central)
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
 
-        # Top Header Bar
+        # 1. Slim Modern Top Header Bar (keeps table at maximum width & height)
         header = QFrame()
         header.setObjectName("HeaderBar")
-        header.setFixedHeight(56)
+        header.setFixedHeight(58)
         hl = QHBoxLayout(header)
         hl.setContentsMargins(16, 0, 16, 0)
-        hl.setSpacing(8)
+        hl.setSpacing(10)
 
         logo_file = find_app_logo()
         if logo_file is not None:
@@ -11226,6 +13120,9 @@ class MainWindow(QMainWindow):
                 logo_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 hl.addWidget(logo_lbl)
 
+        title_lbl = QLabel("إدارة طلبات الأبواب")
+        title_lbl.setStyleSheet("font-size: 16px; font-weight: 800; color: #0F172A;")
+        hl.addWidget(title_lbl)
 
         self.btn_new_order_top = QPushButton("+ طلب جديد")
         self.btn_new_order_top.setObjectName("PrimaryBtn")
@@ -11233,119 +13130,293 @@ class MainWindow(QMainWindow):
         self.btn_new_order_top.clicked.connect(self.open_new_order_dialog)
         hl.addWidget(self.btn_new_order_top)
 
+        hl.addSpacing(8)
+        self.search_entry = QLineEdit()
+        self.search_entry.setPlaceholderText("بحث سريع بالعميل أو رقم الطلب أو الهاتف...")
+        self.search_entry.setMinimumWidth(240)
+        self.search_entry.setMaximumWidth(360)
+        self.search_entry.returnPressed.connect(self.search_invoice)
+        self.search_entry.textChanged.connect(lambda _t: self.refresh())
+        hl.addWidget(self.search_entry, 1)
+
+        self.date_filter_btn = _CompactDateFilterButton(self, placeholder="التاريخ")
+        self.date_filter_btn.filterChanged.connect(self.refresh)
+        hl.addWidget(self.date_filter_btn)
+
+        clr_btn = QPushButton("مسح")
+        clr_btn.setToolTip("مسح البحث وإظهار جميع الطلبات")
+        clr_btn.clicked.connect(self.clear_search)
+        hl.addWidget(clr_btn)
+
         hl.addStretch(1)
+
+        self.lbl_sync_status = QLabel("")
+        self.lbl_sync_status.setFixedSize(12, 12)
+        self.lbl_sync_status.setStyleSheet("background:#94A3B8; border:2px solid #E2E8F0; border-radius:6px;")
+        hl.addWidget(self.lbl_sync_status)
+        self.btn_sync_now = QPushButton("↻")
+        self.btn_sync_now.setFixedSize(30, 30)
+        self.btn_sync_now.setToolTip("مزامنة الآن")
+        self.btn_sync_now.setStyleSheet("padding:0px; font-size:15px; font-weight:800; color:#0F766E;")
+        self.btn_sync_now.clicked.connect(lambda: self.trigger_delta_sync(silent=False))
+        hl.addWidget(self.btn_sync_now)
+
+        self.btn_excel_menu = QPushButton("بيانات ▾")
+        self.btn_excel_menu.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_excel_menu.setToolTip("استيراد/تصدير Excel والنسخ الاحتياطي")
+        self.btn_excel_menu.setStyleSheet("padding:6px 12px; font-size:13px; font-weight:700; color:#0F766E; border:1px solid #99F6E4; background:#F0FDFA; border-radius:6px;")
+        self._excel_menu = QMenu(self)
+        self._act_export_excel = QAction("تصدير Excel", self)
+        self._act_export_excel.triggered.connect(self.export_to_excel)
+        self._act_import_excel = QAction("استيراد Excel", self)
+        self._act_import_excel.triggered.connect(self.import_from_excel)
+        self._act_backup_db = QAction("نسخ احتياطي", self)
+        self._act_backup_db.triggered.connect(self.backup_database)
+        self._act_restore_db = QAction("استعادة نسخة", self)
+        self._act_restore_db.triggered.connect(self.restore_database)
+        self._excel_menu.addAction(self._act_export_excel)
+        self._excel_menu.addAction(self._act_import_excel)
+        self._excel_menu.addSeparator()
+        self._excel_menu.addAction(self._act_backup_db)
+        self._excel_menu.addAction(self._act_restore_db)
+        self.btn_excel_menu.setMenu(self._excel_menu)
+        hl.addWidget(self.btn_excel_menu)
+
+        self.user_avatar_btn = _AvatarBadgeButton(self)
+        self.user_avatar_btn.clicked.connect(self._open_user_menu)
+        hl.addWidget(self.user_avatar_btn)
+
+        root_layout.addWidget(header)
+
+        # 2. Full-Width Workspace (KPI Strip + Orders Table)
+        ws = QWidget()
+        wl = QVBoxLayout(ws)
+        wl.setContentsMargins(16, 10, 26, 12)
+        wl.setSpacing(10)
+
+        # Visual Donut Ring KPI Summary Strip (clickable filters + optional collapse)
+        self._kpi_strip = QFrame()
+        self._kpi_strip.setStyleSheet("background:transparent; border:none;")
+        kpi_row = QHBoxLayout(self._kpi_strip)
+        kpi_row.setContentsMargins(0, 0, 0, 0)
+        kpi_row.setSpacing(10)
+
+        self.kpi_total_card = _DonutKpiCard("إجمالي الطلبات", "#0F766E", "#CCFBF1")
+        self.kpi_total_card.clicked.connect(lambda: self.set_status_filter("all"))
+        self.kpi_active_card = _DonutKpiCard("قيد التصنيع", "#D97706", "#FEF3C7")
+        self.kpi_active_card.clicked.connect(lambda: self.set_status_filter("in_progress"))
+        self.kpi_fp_card = _DonutKpiCard("الإنتاج التام", "#059669", "#D1FAE5")
+        self.kpi_fp_card.clicked.connect(lambda: self.set_status_filter("finished_prod"))
+        self.kpi_overdue_card = _DonutKpiCard("متأخرة", "#DC2626", "#FEE2E2")
+        self.kpi_overdue_card.clicked.connect(lambda: self.set_status_filter("overdue"))
+        self.kpi_rem_card = _DonutKpiCard("المتبقي الكلي ($)", "#059669", "#E2E8F0", show_big_value=True)
+
+        for kw in (self.kpi_total_card, self.kpi_active_card, self.kpi_fp_card, self.kpi_overdue_card, self.kpi_rem_card):
+            kpi_row.addWidget(kw, 1)
+
+        kpi_hidden_saved = self.db.get_setting("kpi_strip_hidden", "0") == "1"
+        self._kpi_strip.setVisible(not kpi_hidden_saved)
+        wl.addWidget(self._kpi_strip)
+
+        # Compact Order Actions Strip (attached directly above table card)
+        act_bar = QHBoxLayout()
+        act_bar.setSpacing(8)
+        self.btn_edit_order = QPushButton("تعديل الطلب المحدد")
+        self.btn_edit_order.setObjectName("UpdateBtn")
+        self.btn_edit_order.clicked.connect(lambda: self.open_edit_order_dialog())
+        act_bar.addWidget(self.btn_edit_order)
+
+        self.btn_print_client = QPushButton("طباعة للعميل")
+        self.btn_print_client.clicked.connect(lambda: self.show_invoice(mode="client"))
+        act_bar.addWidget(self.btn_print_client)
+
+        self.btn_print_prod = QPushButton("طباعة للإنتاج")
+        self.btn_print_prod.clicked.connect(lambda: self.show_invoice(mode="production"))
+        act_bar.addWidget(self.btn_print_prod)
+
+        act_bar.addStretch(1)
+
+        self.btn_toggle_kpi = QPushButton("إظهار الدوائر" if kpi_hidden_saved else "إخفاء الدوائر")
+        self.btn_toggle_kpi.setToolTip("إخفاء أو إظهار شريط المخططات الدائرية لتوسيع الجدول")
+        self.btn_toggle_kpi.setStyleSheet("padding:5px 10px; font-size:12px; color:#475569;")
+        self.btn_toggle_kpi.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_toggle_kpi.clicked.connect(self._toggle_kpi_strip)
+        act_bar.addWidget(self.btn_toggle_kpi)
+
+        btn_menu_hint = QPushButton("☰ التنقل السريع")
+        btn_menu_hint.setStyleSheet("padding:6px 12px; font-size:12.5px; font-weight:700; color:#0F766E; border:1px solid #99F6E4; background:#F0FDFA;")
+        btn_menu_hint.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_menu_hint.clicked.connect(lambda: self._toggle_auto_drawer())
+        act_bar.addWidget(btn_menu_hint)
+        wl.addLayout(act_bar)
+
+        wl.addWidget(self._build_table_card(), 1)
+        root_layout.addWidget(ws, 1)
+
+        # 3. AutoCAD-2023-style Auto-Hide Side Navigation Drawer (left edge overlay)
+        self._drawer_open = False
+        self._drawer_pinned = False
+        self._drawer_close_timer = QTimer(self)
+        self._drawer_close_timer.setSingleShot(True)
+        self._drawer_close_timer.setInterval(260)
+        self._drawer_close_timer.timeout.connect(self._auto_close_drawer_if_outside)
+
+        self._drawer_handle = _RotatedDrawerHandle("التنقل السريع", central)
+        self._drawer_handle.setToolTip("مرّر الماوس أو اضغط لفتح القائمة الجانبية")
+        self._drawer_handle.clicked.connect(self._toggle_auto_drawer)
+        self._drawer_handle.installEventFilter(self)
+
+        self._drawer_panel = QFrame(central)
+        self._drawer_panel.setObjectName("AutoDrawerPanel")
+        self._drawer_panel.setFixedWidth(248)
+        self._drawer_panel.hide()
+        self._drawer_panel.installEventFilter(self)
+
+        dp_lay = QVBoxLayout(self._drawer_panel)
+        dp_lay.setContentsMargins(12, 12, 12, 12)
+        dp_lay.setSpacing(6)
+
+        dp_hdr = QHBoxLayout()
+        dp_title = QLabel("التنقل السريع")
+        dp_title.setStyleSheet("font-size:15px; font-weight:800; color:#0F172A;")
+        self._btn_drawer_pin = QPushButton("📌")
+        self._btn_drawer_pin.setFixedSize(30, 30)
+        self._btn_drawer_pin.setCheckable(True)
+        self._btn_drawer_pin.setToolTip("تثبيت القائمة / إخفاء تلقائي")
+        self._btn_drawer_pin.setStyleSheet("padding:2px; font-size:13px;")
+        self._btn_drawer_pin.toggled.connect(self._on_drawer_pin_toggled)
+        btn_dp_close = QPushButton("×")
+        btn_dp_close.setFixedSize(30, 30)
+        btn_dp_close.setStyleSheet("padding:0px; font-size:16px; font-weight:700;")
+        btn_dp_close.clicked.connect(self._close_auto_drawer)
+        dp_hdr.addWidget(dp_title)
+        dp_hdr.addStretch(1)
+        dp_hdr.addWidget(self._btn_drawer_pin)
+        dp_hdr.addWidget(btn_dp_close)
+        dp_lay.addLayout(dp_hdr)
+
+        sep_dp = QFrame()
+        sep_dp.setFrameShape(QFrame.Shape.HLine)
+        sep_dp.setStyleSheet("color:#E2E8F0;")
+        dp_lay.addWidget(sep_dp)
 
         self.nav_btns: dict[str, QPushButton] = {}
         self.nav_warehouse_btn: Optional[QPushButton] = None
         self.nav_production_stock_btn: Optional[QPushButton] = None
         for key_id, txt, slot in [
-            ("all", "عرض الكل", self.clear_search),
-            ("alerts", "فحص التنبيهات", lambda: self.check_alerts(show_popup=True)),
-            ("lists", "تعديل القوائم", self.open_options_editor),
-            ("stats", "تقارير", self.open_stats),
-            ("warehouse", "المخزن", self.open_warehouse),
-            ("production_stock", "الإنتاج المخزني", self.open_production_stock),
-            ("users_admin", "الحسابات", self.open_users_admin),
-            ("cloud_sync", "إعدادات المزامنة", self.open_cloud_sync),
+            ("all", "🏠  عرض جميع الطلبات", self.clear_search),
+            ("alerts", "🔔  فحص التنبيهات", lambda: self.check_alerts(show_popup=True)),
+            ("warehouse", "📦  المخزن والتركيبات", self.open_warehouse),
+            ("production_stock", "🏭  الإنتاج المخزني", self.open_production_stock),
+            ("stats", "📊  التقارير والإحصائيات", self.open_stats),
+            ("users_admin", "👥  الحسابات والصلاحيات", self.open_users_admin),
+            ("cloud_sync", "☁️  إعدادات المزامنة", self.open_cloud_sync),
         ]:
             b = QPushButton(txt)
-            b.setObjectName("NavLink")
+            b.setObjectName("DrawerNavBtn")
             b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.clicked.connect(slot)
+            def _make_cb(fn=slot):
+                def _cb() -> None:
+                    if not self._drawer_pinned:
+                        self._close_auto_drawer()
+                    fn()
+                return _cb
+            b.clicked.connect(_make_cb())
             self.nav_btns[key_id] = b
             if key_id == "warehouse":
                 self.nav_warehouse_btn = b
             if key_id == "production_stock":
                 self.nav_production_stock_btn = b
-            hl.addWidget(b)
+            dp_lay.addWidget(b)
 
-        hl.addStretch(1)
-        self.lbl_sync_status = QLabel("أوفلاين ⏸")
-        hl.addWidget(self.lbl_sync_status)
-        self.btn_sync_now = QPushButton("مزامنة الآن")
-        self.btn_sync_now.setStyleSheet("padding:4px 9px; font-size:11.5px; font-weight:700;")
-        self.btn_sync_now.clicked.connect(lambda: self.trigger_delta_sync(silent=False))
-        hl.addWidget(self.btn_sync_now)
+        dp_lay.addStretch(1)
 
-        self.lbl_user_chip = QLabel("")
-        self.lbl_user_chip.setStyleSheet(
-            "background:#F1F5F9; border:1px solid #CBD5E1; border-radius:6px; padding:4px 10px; font-size:12px; font-weight:700; color:#0F172A;"
+        btn_switch_d = QPushButton("🔄  تبديل المستخدم")
+        btn_switch_d.setObjectName("DrawerNavBtn")
+        btn_switch_d.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_switch_d.clicked.connect(lambda: (self._close_auto_drawer(), self.switch_user()))
+        dp_lay.addWidget(btn_switch_d)
+
+        dp_tip = QLabel("تقفل تلقائياً عند إبعاد الماوس")
+        dp_tip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dp_tip.setStyleSheet("font-size:11px; color:#94A3B8; padding-top:4px;")
+        dp_lay.addWidget(dp_tip)
+
+        QTimer.singleShot(0, self._reposition_auto_drawer)
+
+    def _reposition_auto_drawer(self) -> None:
+        if not hasattr(self, "_central_widget") or not hasattr(self, "_drawer_handle"):
+            return
+        ch = self._central_widget.height()
+        top_y = 62
+        avail_h = max(240, ch - top_y - 12)
+        hy = top_y + max(10, (avail_h - self._drawer_handle.height()) // 3)
+        self._drawer_handle.move(0, hy)
+        self._drawer_handle.raise_()
+        self._drawer_panel.setGeometry(0, top_y, 248, avail_h)
+        if self._drawer_open:
+            self._drawer_panel.raise_()
+
+    def _open_auto_drawer(self) -> None:
+        self._drawer_close_timer.stop()
+        self._drawer_open = True
+        self._reposition_auto_drawer()
+        self._drawer_panel.show()
+        self._drawer_panel.raise_()
+
+    def _close_auto_drawer(self) -> None:
+        self._drawer_close_timer.stop()
+        if self._drawer_pinned:
+            return
+        self._drawer_open = False
+        self._drawer_panel.hide()
+        self._drawer_handle.raise_()
+
+    def _toggle_auto_drawer(self) -> None:
+        if self._drawer_open and not self._drawer_pinned:
+            self._close_auto_drawer()
+        else:
+            self._open_auto_drawer()
+
+    def _toggle_kpi_strip(self) -> None:
+        if not hasattr(self, "_kpi_strip"):
+            return
+        next_vis = not self._kpi_strip.isVisible()
+        self._kpi_strip.setVisible(next_vis)
+        self.db.set_setting("kpi_strip_hidden", "0" if next_vis else "1")
+        if hasattr(self, "btn_toggle_kpi"):
+            self.btn_toggle_kpi.setText("إخفاء الدوائر" if next_vis else "إظهار الدوائر")
+
+    def _on_drawer_pin_toggled(self, checked: bool) -> None:
+        self._drawer_pinned = checked
+        self._btn_drawer_pin.setStyleSheet(
+            "padding:2px; font-size:13px; background:#CCFBF1; border:1px solid #0F766E; border-radius:4px;"
+            if checked
+            else "padding:2px; font-size:13px;"
         )
-        hl.addWidget(self.lbl_user_chip)
+        if checked:
+            self._open_auto_drawer()
 
-        switch_btn = QPushButton("تبديل المستخدم")
-        switch_btn.setStyleSheet("padding:5px 10px; font-size:12px;")
-        switch_btn.clicked.connect(self.switch_user)
-        hl.addWidget(switch_btn)
+    def _auto_close_drawer_if_outside(self) -> None:
+        if self._drawer_pinned or not self._drawer_open:
+            return
+        if not self._drawer_panel.underMouse() and not self._drawer_handle.underMouse():
+            self._close_auto_drawer()
 
-        self.btn_export_excel = QPushButton("تصدير Excel")
-        self.btn_export_excel.setObjectName("PrimaryBtn")
-        self.btn_export_excel.clicked.connect(self.export_to_excel)
-        hl.addWidget(self.btn_export_excel)
-        root_layout.addWidget(header)
+    def eventFilter(self, obj, event) -> bool:
+        if hasattr(self, "_drawer_handle") and obj in (self._drawer_handle, self._drawer_panel):
+            if event.type() == QEvent.Type.Enter:
+                self._drawer_close_timer.stop()
+                if not self._drawer_open:
+                    self._open_auto_drawer()
+            elif event.type() == QEvent.Type.Leave:
+                if not self._drawer_pinned:
+                    self._drawer_close_timer.start()
+        return super().eventFilter(obj, event)
 
-        # Toolbar
-        toolbar = QFrame()
-        toolbar.setObjectName("ToolBar")
-        tl = QHBoxLayout(toolbar)
-        tl.setContentsMargins(18, 8, 18, 8)
-        tl.setSpacing(8)
-
-        self.search_entry = QLineEdit()
-        self.search_entry.setPlaceholderText("بحث بالعميل أو رقم الطلب أو الهاتف...")
-        self.search_entry.setFixedWidth(220)
-        self.search_entry.returnPressed.connect(self.search_invoice)
-        self.search_entry.textChanged.connect(lambda _t: self.refresh())
-        tl.addWidget(self.search_entry)
-
-        self.month_entry = QLineEdit()
-        self.month_entry.setPlaceholderText("الشهر (2026-12)")
-        self.month_entry.setFixedWidth(108)
-        self.month_entry.textChanged.connect(lambda _t: self.refresh())
-        tl.addWidget(self.month_entry)
-
-        self.year_entry = QLineEdit()
-        self.year_entry.setPlaceholderText("السنة (2026)")
-        self.year_entry.setFixedWidth(92)
-        self.year_entry.textChanged.connect(lambda _t: self.refresh())
-        tl.addWidget(self.year_entry)
-
-        search_btn = QPushButton("بحث")
-        search_btn.clicked.connect(self.search_invoice)
-        tl.addWidget(search_btn)
-
-        clr_btn = QPushButton("مسح البحث")
-        clr_btn.clicked.connect(self.clear_search)
-        tl.addWidget(clr_btn)
-
-        tl.addStretch(1)
-
-        self.btn_edit_order = QPushButton("تعديل الطلب المحدد")
-        self.btn_edit_order.setObjectName("UpdateBtn")
-        self.btn_edit_order.clicked.connect(lambda: self.open_edit_order_dialog())
-        tl.addWidget(self.btn_edit_order)
-
-        self.btn_import_excel = QPushButton("استيراد Excel")
-        self.btn_import_excel.clicked.connect(self.import_from_excel)
-        tl.addWidget(self.btn_import_excel)
-
-        self.btn_print_client = QPushButton("طباعة للعميل")
-        self.btn_print_client.clicked.connect(lambda: self.show_invoice(mode="client"))
-        tl.addWidget(self.btn_print_client)
-
-        self.btn_print_prod = QPushButton("طباعة للإنتاج")
-        self.btn_print_prod.clicked.connect(lambda: self.show_invoice(mode="production"))
-        tl.addWidget(self.btn_print_prod)
-
-        root_layout.addWidget(toolbar)
-
-        # Full-Width Orders Table Workspace
-        ws = QWidget()
-        wl = QVBoxLayout(ws)
-        wl.setContentsMargins(14, 12, 14, 12)
-        wl.setSpacing(10)
-        wl.addWidget(self._build_table_card(), 1)
-        root_layout.addWidget(ws, 1)
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._reposition_auto_drawer()
 
     def _build_table_card(self) -> QFrame:
         card = QFrame()
@@ -11356,36 +13427,23 @@ class MainWindow(QMainWindow):
 
         top = QHBoxLayout()
         top.setSpacing(6)
-        self.filter_tabs: dict[str, QPushButton] = {}
-        for k, label in [
-            ("all", "الكل"),
-            ("finished_prod", "الإنتاج التام"),
-            ("active", "قيد التصنيع"),
-            ("overdue", "متأخر"),
-            ("upcoming", "قريب"),
-            ("completed", "تم الاستلام"),
-            ("siraj_pending", "السراج"),
-        ]:
-            b = QPushButton(label)
-            b.setObjectName("FilterTab")
-            b.setProperty("active", k == "all")
-            b.clicked.connect(lambda _=False, key=k: self.set_status_filter(key))
-            self.filter_tabs[k] = b
-            top.addWidget(b)
+        self._current_sort_mode = "order_no_desc"
+        self._status_counts_cache: dict[str, int] = {}
 
-        top.addSpacing(8)
-        lbl_sort = QLabel("الترتيب:")
-        lbl_sort.setObjectName("FieldLabel")
-        top.addWidget(lbl_sort)
-        self.sort_combo = QComboBox()
-        self.sort_combo.setMinimumWidth(195)
-        self.sort_combo.addItem("رقم الطلب (الأحدث أولاً)", "order_no_desc")
-        self.sort_combo.addItem("رقم الطلب (الأقدم أولاً)", "order_no_asc")
-        self.sort_combo.addItem("تاريخ الطلب (الأحدث أولاً)", "order_date_desc")
-        self.sort_combo.addItem("آخر تحديث (الأحدث تعديلاً)", "updated_at_desc")
-        self.sort_combo.addItem("موعد التسليم (الأقرب أولاً)", "delivery_date_asc")
-        self.sort_combo.currentIndexChanged.connect(lambda _i: self.refresh())
-        top.addWidget(self.sort_combo)
+        self.btn_status_filter = QPushButton("الحالة: الكل ▾")
+        self.btn_status_filter.setObjectName("FilterTab")
+        self.btn_status_filter.setProperty("active", True)
+        self.btn_status_filter.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_status_filter.clicked.connect(self._open_status_menu)
+        top.addWidget(self.btn_status_filter)
+
+        self.btn_sort_menu = QPushButton("⇅")
+        self.btn_sort_menu.setObjectName("FilterTab")
+        self.btn_sort_menu.setFixedWidth(36)
+        self.btn_sort_menu.setToolTip("ترتيب الطلبات")
+        self.btn_sort_menu.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sort_menu.clicked.connect(self._open_sort_menu)
+        top.addWidget(self.btn_sort_menu)
 
         self.btn_columns = QPushButton("الأعمدة ▾")
         self.btn_columns.setObjectName("FilterTab")
@@ -11416,14 +13474,12 @@ class MainWindow(QMainWindow):
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(46)
         self.table.setAlternatingRowColors(False)
-        hdr = self.table.horizontalHeader()
+        hdr = _StageHeaderView(Qt.Orientation.Horizontal, self.table)
+        self.table.setHorizontalHeader(hdr)
         hdr.setFixedHeight(48)
         hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hdr.setSectionsMovable(True)
-        hdr.setStyleSheet(
-            "QHeaderView::section { font-size: 12px; font-weight: 700; padding: 4px 6px; background: #F1F5F9; color: #0F172A; border: none; border-bottom: 1px solid #CBD5E1; border-left: 1px solid #E2E8F0; }"
-        )
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         for c_i, (_ck, _clbl, c_w, _locked) in enumerate(ORDERS_TABLE_COLUMNS):
             if c_i != 1:
@@ -11449,7 +13505,7 @@ class MainWindow(QMainWindow):
         try:
             col_keys = [c[0] for c in ORDERS_TABLE_COLUMNS]
             locked_keys = {c[0] for c in ORDERS_TABLE_COLUMNS if c[3]}
-            raw_hidden = self.db.get_setting("orders_col_hidden", "")
+            raw_hidden = self.db.get_setting("orders_col_hidden_v2", "")
             self._orders_col_hidden = set()
             if raw_hidden:
                 try:
@@ -11458,7 +13514,7 @@ class MainWindow(QMainWindow):
                         self._orders_col_hidden = {str(x) for x in arr_h if str(x) in col_keys and str(x) not in locked_keys}
                 except Exception:
                     pass
-            raw_widths = self.db.get_setting("orders_col_widths", "")
+            raw_widths = self.db.get_setting("orders_col_widths_v2", "")
             if raw_widths:
                 try:
                     w_map = json.loads(raw_widths)
@@ -11466,11 +13522,11 @@ class MainWindow(QMainWindow):
                         for idx, (ck, _lbl, _dw, _lk) in enumerate(ORDERS_TABLE_COLUMNS):
                             if idx != 1 and ck in w_map:
                                 wv = _to_int(w_map[ck])
-                                if 45 <= wv <= 600:
+                                if 42 <= wv <= 600:
                                     self.table.setColumnWidth(idx, wv)
                 except Exception:
                     pass
-            raw_order = self.db.get_setting("orders_col_order", "")
+            raw_order = self.db.get_setting("orders_col_order_v2", "")
             hdr = self.table.horizontalHeader()
             if raw_order:
                 try:
@@ -11505,9 +13561,9 @@ class MainWindow(QMainWindow):
             for idx, (ck, _lbl, _dw, _lk) in enumerate(ORDERS_TABLE_COLUMNS)
             if idx != 1
         }
-        self.db.set_setting("orders_col_order", json.dumps(order, ensure_ascii=False))
-        self.db.set_setting("orders_col_hidden", json.dumps(sorted(self._orders_col_hidden), ensure_ascii=False))
-        self.db.set_setting("orders_col_widths", json.dumps(widths, ensure_ascii=False))
+        self.db.set_setting("orders_col_order_v2", json.dumps(order, ensure_ascii=False))
+        self.db.set_setting("orders_col_hidden_v2", json.dumps(sorted(self._orders_col_hidden), ensure_ascii=False))
+        self.db.set_setting("orders_col_widths_v2", json.dumps(widths, ensure_ascii=False))
 
     def _on_orders_col_moved(self, _logical: int, _old_v: int, _new_v: int) -> None:
         self._save_orders_table_prefs()
@@ -11634,9 +13690,7 @@ class MainWindow(QMainWindow):
                 amap[str(ono)] = (txt, "yellow")
 
         wh_crit = self.db.get_critical_warehouse_items()
-        siraj_tab = self.filter_tabs.get("siraj_pending")
-        if siraj_tab is not None:
-            siraj_tab.setText(f"السراج ({len(siraj_rows)})" if siraj_rows else "السراج")
+        self._siraj_count_cache = len(siraj_rows)
 
         if siraj_rows or late_rows:
             parts: list[str] = []
@@ -11673,36 +13727,109 @@ class MainWindow(QMainWindow):
             AlertsDialog(late_rows, soon_rows, siraj_rows, wh_crit, self).exec()
         return amap
 
+    def _status_menu_items(self) -> list[tuple[str, str]]:
+        return [
+            ("all", "الكل"),
+            ("not_started", "جديد (لم يبدأ)"),
+            ("in_progress", "قيد التصنيع (جزئي)"),
+            ("finished_prod", "الإنتاج التام (مخزن مؤقت)"),
+            ("partial_deliv", "تسليم جزئي"),
+            ("completed", "مستلم بالكامل"),
+            ("overdue", "متأخرة"),
+            ("upcoming", "قريبة التسليم"),
+            ("siraj_pending", "بانتظار السراج"),
+        ]
+
+    def _update_status_button_label(self) -> None:
+        if not hasattr(self, "btn_status_filter"):
+            return
+        labels = dict(self._status_menu_items())
+        lbl = labels.get(self.current_status_filter, "الكل")
+        cnt = self._status_counts_cache.get(self.current_status_filter, 0)
+        self.btn_status_filter.setText(f"الحالة: {lbl} ({cnt}) ▾")
+
+    def _open_status_menu(self) -> None:
+        menu = QMenu(self)
+        for k, lbl in self._status_menu_items():
+            cnt = self._status_counts_cache.get(k, 0)
+            act = QAction(f"{lbl} ({cnt})", self)
+            act.setCheckable(True)
+            act.setChecked(self.current_status_filter == k)
+            act.triggered.connect(lambda _=False, key=k: self.set_status_filter(key))
+            menu.addAction(act)
+        menu.exec(self.btn_status_filter.mapToGlobal(QPoint(0, self.btn_status_filter.height())))
+
+    def _open_sort_menu(self) -> None:
+        menu = QMenu(self)
+        for mode, lbl in [
+            ("order_no_desc", "رقم الطلب (الأحدث أولاً)"),
+            ("order_no_asc", "رقم الطلب (الأقدم أولاً)"),
+            ("order_date_desc", "تاريخ الطلب (الأحدث أولاً)"),
+            ("updated_at_desc", "آخر تحديث (الأحدث تعديلاً)"),
+            ("delivery_date_asc", "موعد التسليم (الأقرب أولاً)"),
+        ]:
+            act = QAction(lbl, self)
+            act.setCheckable(True)
+            act.setChecked(getattr(self, "_current_sort_mode", "order_no_desc") == mode)
+            act.triggered.connect(lambda _=False, m_id=mode: self._set_sort_mode(m_id))
+            menu.addAction(act)
+        menu.exec(self.btn_sort_menu.mapToGlobal(QPoint(0, self.btn_sort_menu.height())))
+
+    def _set_sort_mode(self, mode: str) -> None:
+        self._current_sort_mode = mode
+        self.refresh()
+
+    def _open_user_menu(self) -> None:
+        role = str(self.current_user.get("role") or "custom")
+        rlabel = ROLE_LABELS.get(role, role).split("(")[0].strip()
+        menu = QMenu(self)
+        info = QAction(f"{self.current_user.get('full_name') or self.current_user.get('username')} · {rlabel}", self)
+        info.setEnabled(False)
+        menu.addAction(info)
+        menu.addSeparator()
+        act_prof = QAction("👤  حسابي (الاسم / الصورة / كلمة المرور)", self)
+        act_prof.triggered.connect(self.open_own_profile)
+        act_sw = QAction("🔄  تبديل المستخدم", self)
+        act_sw.triggered.connect(self.switch_user)
+        menu.addAction(act_prof)
+        menu.addAction(act_sw)
+        menu.exec(self.user_avatar_btn.mapToGlobal(QPoint(0, self.user_avatar_btn.height())))
+
+    def open_own_profile(self) -> None:
+        dlg = _UserProfileDialog(self.db, self.current_user, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.saved:
+            self.current_user.update(dlg.current_user)
+            self._apply_permissions()
+            self._schedule_auto_sync()
+        else:
+            # Even if canceled after changing local avatar, refresh badge immediately
+            self._apply_permissions()
+
     def set_status_filter(self, key: str) -> None:
         self.current_status_filter = key
-        for k, btn in self.filter_tabs.items():
-            btn.setProperty("active", k == key)
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+        self._update_status_button_label()
         self.refresh()
 
     def clear_search(self) -> None:
         self.search_entry.clear()
-        self.month_entry.clear()
-        self.year_entry.clear()
+        self.date_filter_btn.clear_filter()
         self.set_status_filter("all")
 
     def _build_filter(self) -> tuple[str, list[str]]:
         search = self.search_entry.text().strip()
-        month = self.month_entry.text().strip()
-        year = self.year_entry.text().strip()
+        exact_d, month, year = self.date_filter_btn.get_parts()
         conds: list[str] = []
         params: list[str] = []
         if search:
             conds.append("(order_no = ? OR customer LIKE ? OR phone LIKE ?)")
             params += [search, f"%{search}%", f"%{search}%"]
-        if month:
-            m = month.replace("/", "-")
-            if len(m) == 2 and m.isdigit():
-                m = f"{date.today().year}-{m}"
+        if exact_d:
             conds.append("(order_date LIKE ? OR mfg_date LIKE ?)")
-            params += [f"{m}%", f"{m}%"]
-        if year:
+            params += [f"{exact_d}%", f"{exact_d}%"]
+        elif month:
+            conds.append("(order_date LIKE ? OR mfg_date LIKE ?)")
+            params += [f"{month}%", f"{month}%"]
+        elif year:
             conds.append("(order_date LIKE ? OR mfg_date LIKE ?)")
             params += [f"{year}%", f"{year}%"]
         where = " WHERE " + " AND ".join(conds) if conds else ""
@@ -11738,13 +13865,14 @@ class MainWindow(QMainWindow):
             "SELECT id,order_no,customer,phone,governorate,measure,model,color,"
             "doors_count,jargouba_count,kafarat_count,"
             "doors_received,jargouba_received,kafarat_received,order_date,delivery_date,receiver,"
-            "remaining,siraj_sold,siraj_invoice_no,updated_at "
+            "remaining,siraj_sold,siraj_invoice_no,updated_at,"
+            "price,jargouba_price,kafarat_price,maliya,maliya_count,maliya_price "
             f"FROM orders{where}"
         )
         self.db.cur.execute(q, params)
         rows = self.db.cur.fetchall()
 
-        sort_mode = self.sort_combo.currentData() if hasattr(self, "sort_combo") else "order_no_desc"
+        sort_mode = getattr(self, "_current_sort_mode", "order_no_desc")
 
         def _ono_key(row_t: tuple) -> tuple[int, int, str, int]:
             oid_v = _to_int(row_t[0])
@@ -11767,18 +13895,50 @@ class MainWindow(QMainWindow):
 
         show_fin = self.has_perm("finance_view")
         rem_hidden = (not show_fin) or ("remaining" in getattr(self, "_orders_col_hidden", set()))
-        self.table.setColumnHidden(9, rem_hidden)
+        self.table.setColumnHidden(ORDERS_REM_COL_IDX, rem_hidden)
 
-        # Count invoices with manufactured quantities for the الإنتاج التام tab badge
-        finished_prod_count = 0
-        for row in rows:
-            _oid_c, ono_c = row[0], row[1]
-            dp_c, jp_c, kp_c = prod_map.get(str(ono_c), (0, 0, 0))
-            if dp_c > 0 or jp_c > 0 or kp_c > 0:
-                finished_prod_count += 1
-        fp_tab = self.filter_tabs.get("finished_prod")
-        if fp_tab is not None:
-            fp_tab.setText(f"الإنتاج التام ({finished_prod_count})" if finished_prod_count else "الإنتاج التام")
+        # Compute exact international ERP counts for status dropdown + Donut KPIs
+        st_counts = {
+            "all": len(rows),
+            "not_started": 0,
+            "in_progress": 0,
+            "finished_prod": 0,
+            "partial_deliv": 0,
+            "completed": 0,
+            "overdue": 0,
+            "upcoming": 0,
+            "siraj_pending": 0,
+        }
+        for row_c in rows:
+            ono_c = str(row_c[1])
+            dn_c, jn_c, kn_c = _to_int(row_c[8]), _to_int(row_c[9]), _to_int(row_c[10])
+            dg_c, jg_c, kg_c = _to_int(row_c[11]), _to_int(row_c[12]), _to_int(row_c[13])
+            ssold_c = _to_int(row_c[18]) == 1
+            dp_c, jp_c, kp_c = prod_map.get(ono_c, (0, 0, 0))
+            has_p_c = (dp_c > 0 or jp_c > 0 or kp_c > 0)
+            all_p_c = (dn_c > 0 or jn_c > 0 or kn_c > 0) and dp_c >= dn_c and jp_c >= jn_c and kp_c >= kn_c
+            f_rec_c = is_fully_received(dn_c, jn_c, kn_c, dg_c, jg_c, kg_c)
+            has_d_c = (dg_c > 0 or jg_c > 0 or kg_c > 0)
+            if not has_p_c and not f_rec_c:
+                st_counts["not_started"] += 1
+            if has_p_c and not all_p_c and not f_rec_c:
+                st_counts["in_progress"] += 1
+            if all_p_c and not f_rec_c:
+                st_counts["finished_prod"] += 1
+            if has_d_c and not f_rec_c:
+                st_counts["partial_deliv"] += 1
+            if f_rec_c:
+                st_counts["completed"] += 1
+                if not ssold_c:
+                    st_counts["siraj_pending"] += 1
+            else:
+                _, tg_c = alerts.get(ono_c, ("-", "ok"))
+                if tg_c == "red":
+                    st_counts["overdue"] += 1
+                elif tg_c == "yellow":
+                    st_counts["upcoming"] += 1
+        self._status_counts_cache = st_counts
+        self._update_status_button_label()
 
         # 3 calm status colors for the mobile-style leading stripe
         stripe_palette = {
@@ -11788,7 +13948,7 @@ class MainWindow(QMainWindow):
             "siraj": "#D97706",   # بانتظار البيع بالسراج
         }
 
-        filtered: list[tuple[tuple, str, str, tuple, tuple, tuple, float]] = []
+        filtered: list[tuple[tuple, str, str, float]] = []
         tot_prod_d = 0
         tot_prod_j = 0
         tot_prod_k = 0
@@ -11798,7 +13958,8 @@ class MainWindow(QMainWindow):
             (
                 _oid, ono, cust, phone, gov, meas, mod, col,
                 dc, jc, kc, dg, jg, kg, odate, dele, recv,
-                rem_usd, ssold, sinv, _upd
+                rem_usd, ssold, sinv, _upd,
+                _prc, _jprc, _kprc, _mal, _mc, _mp,
             ) = row
             dn, jn, kn = _to_int(dc), _to_int(jc), _to_int(kc)
             dgot, jgot, kgot = _to_int(dg), _to_int(jg), _to_int(kg)
@@ -11822,7 +13983,14 @@ class MainWindow(QMainWindow):
                 else:
                     tag, atxt = "green", "تم ✅"
 
-            if self.current_status_filter == "finished_prod" and not has_prod:
+            has_deliv = (dgot > 0 or jgot > 0 or kgot > 0)
+            if self.current_status_filter == "not_started" and (has_prod or fully_rec):
+                continue
+            if self.current_status_filter == "in_progress" and not (has_prod and not all_prod_done and not fully_rec):
+                continue
+            if self.current_status_filter == "finished_prod" and not (all_prod_done and not fully_rec):
+                continue
+            if self.current_status_filter == "partial_deliv" and not (has_deliv and not fully_rec):
                 continue
             if self.current_status_filter == "siraj_pending" and not pending_siraj:
                 continue
@@ -11843,26 +14011,23 @@ class MainWindow(QMainWindow):
             spec_parts = [p for p in [str(meas or "").strip(), str(mod or "").strip(), str(col or "").strip()] if p]
             spec_disp = " · ".join(spec_parts) or "-"
 
-            if self.current_status_filter == "finished_prod":
-                d_cell = f"مصنّع: {dp} / {dn}" if (dn > 0 or dp > 0) else "-"
-                j_cell = f"مصنّع: {jp_cnt} / {jn}" if (jn > 0 or jp_cnt > 0) else "-"
-                k_cell = f"مصنّع: {kp_cnt} / {kn}" if (kn > 0 or kp_cnt > 0) else "-"
-            else:
-                d_cell = f"{dn} / {dp} / {dgot}" if (dn > 0 or dp > 0 or dgot > 0) else "-"
-                j_cell = f"{jn} / {jp_cnt} / {jgot}" if (jn > 0 or jp_cnt > 0 or jgot > 0) else "-"
-                k_cell = f"{kn} / {kp_cnt} / {kgot}" if (kn > 0 or kp_cnt > 0 or kgot > 0) else "-"
+            def _fmt_n(v: int) -> str:
+                return str(v) if v > 0 else "—"
+
             dates_cell = f"{str(odate or '-')}\n← {str(dele or '-')}"
 
+            # Two-track ERP status display: Production line + Delivery line
+            prod_line = "إنتاج تام ✅" if all_prod_done else ("قيد التصنيع" if has_prod else "لم يبدأ")
             if is_siraj_sold:
                 inv_part = f" #{sinv}" if str(sinv or "").strip() else ""
-                status_cell = f"{atxt}\nمباع بالسراج{inv_part}"
-            elif self.current_status_filter == "finished_prod":
-                p_lbl = "تصنيع مكتمل ✅" if all_prod_done else "تصنيع جزئي"
-                status_cell = f"{p_lbl}\n{atxt}"
-            elif dgot > 0 or jgot > 0 or kgot > 0:
-                status_cell = f"مستلم جزئياً\n{atxt}" if not fully_rec else atxt
+                status_cell = f"مستلم بالكامل ✅\nمباع بالسراج{inv_part}"
+            elif fully_rec:
+                status_cell = f"مستلم بالكامل ✅\nيجب البيع بالسراج ⚠️"
+            elif has_deliv:
+                deliv_line = f"تسليم جزئي · {atxt}" if tag == "red" else "تسليم جزئي"
+                status_cell = f"{prod_line}\n{deliv_line}"
             else:
-                status_cell = f"قيد التصنيع\n{atxt}" if atxt not in ("-", "قيد التصنيع") else "قيد التصنيع"
+                status_cell = f"{prod_line}\n{atxt}" if atxt not in ("-", "قيد التصنيع") else f"{prod_line}\nلم يُسلّم"
 
             rem_f = _to_float(rem_usd)
             rem_cell = f"${rem_f:,.2f}" if show_fin else "-"
@@ -11871,52 +14036,73 @@ class MainWindow(QMainWindow):
             tot_prod_k += kp_cnt
             tot_rem_usd += rem_f
 
-            # Use green stripe for finished full production in الإنتاج التام view
             row_stripe_tag = "green" if (self.current_status_filter == "finished_prod" and all_prod_done) else tag
             filtered.append((
-                (ono, cust_disp, phone_disp, spec_disp, d_cell, j_cell, k_cell, dates_cell, status_cell, rem_cell),
+                (
+                    ono, cust_disp, phone_disp, spec_disp,
+                    _fmt_n(dn), _fmt_n(jn), _fmt_n(kn),
+                    _fmt_n(dp), _fmt_n(jp_cnt), _fmt_n(kp_cnt),
+                    _fmt_n(dgot), _fmt_n(jgot), _fmt_n(kgot),
+                    dates_cell, status_cell, rem_cell,
+                ),
                 row_stripe_tag,
                 str(ono),
-                (dn, dp, dgot),
-                (jn, jp_cnt, jgot),
-                (kn, kp_cnt, kgot),
                 rem_f,
             ))
 
         self.table.setRowCount(len(filtered))
         self.visible_order_nos = []
         restore_row = -1
-        for r_idx, (vals, tag, ono_str, d_prog, j_prog, k_prog, rem_f) in enumerate(filtered):
+        for r_idx, (vals, tag, ono_str, rem_f) in enumerate(filtered):
             self.visible_order_nos.append(ono_str)
             if prev_ono and ono_str == prev_ono:
                 restore_row = r_idx
 
             if tag == "red":
-                bg = QColor("#FFF5F5")
+                base_bg = "#FFF5F5"
             elif tag == "green":
-                bg = QColor("#F7FEF9")
+                base_bg = "#F7FEF9"
             else:
-                bg = QColor("#FFFFFF") if (r_idx % 2 == 0) else QColor("#F8FAFC")
+                base_bg = "#FFFFFF" if (r_idx % 2 == 0) else "#F8FAFC"
 
             stripe_hex = stripe_palette.get(tag, "#D97706")
             for c_idx, val in enumerate(vals):
                 item = QTableWidgetItem(str(val or ""))
-                item.setData(_OrderTableDelegate.ROLE_BG, bg.name())
+                ck = ORDERS_TABLE_COLUMNS[c_idx][0]
+                g_style = ORDERS_COL_GROUP_STYLE.get(ck)
+                if g_style and tag not in ("red", "green"):
+                    cell_bg = g_style[3]
+                else:
+                    cell_bg = base_bg
+                item.setData(_OrderTableDelegate.ROLE_BG, cell_bg)
                 item.setData(_OrderTableDelegate.ROLE_STRIPE, stripe_hex)
-                if c_idx == 4:
-                    item.setData(_OrderTableDelegate.ROLE_PROG, d_prog)
-                elif c_idx == 5:
-                    item.setData(_OrderTableDelegate.ROLE_PROG, j_prog)
-                elif c_idx == 6:
-                    item.setData(_OrderTableDelegate.ROLE_PROG, k_prog)
                 if c_idx != 1:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if c_idx == 9 and show_fin:
+                if g_style:
+                    val_str = str(val or "")
+                    if val_str == "—":
+                        item.setForeground(QColor("#CBD5E1"))
+                    elif ck.startswith("prod_"):
+                        item.setForeground(QColor("#92400E") if self.current_status_filter != "finished_prod" else QColor("#047857"))
+                        f_p = item.font()
+                        f_p.setBold(True)
+                        item.setFont(f_p)
+                    elif ck.startswith("deliv_"):
+                        item.setForeground(QColor("#065F46"))
+                        f_d = item.font()
+                        f_d.setBold(True)
+                        item.setFont(f_d)
+                    else:
+                        item.setForeground(QColor("#1E3A8A"))
+                        f_q = item.font()
+                        f_q.setBold(True)
+                        item.setFont(f_q)
+                if c_idx == ORDERS_REM_COL_IDX and show_fin:
                     item.setForeground(QColor("#B91C1C") if rem_f > 0.01 else QColor("#047857"))
                     f_bold = item.font()
                     f_bold.setBold(True)
                     item.setFont(f_bold)
-                if c_idx == 8:
+                if c_idx == ORDERS_STATUS_COL_IDX:
                     item.setForeground(QColor("#991B1B") if tag == "red" else (QColor("#065F46") if tag == "green" else QColor("#92400E")))
                 self.table.setItem(r_idx, c_idx, item)
 
@@ -11927,8 +14113,55 @@ class MainWindow(QMainWindow):
         fin_summary = f"  |  المتبقي الكلي: ${tot_rem_usd:,.2f}" if show_fin else ""
         self.table_footer_lbl.setText(
             f"المعروض: {len(filtered)} طلب  |  إجمالي المصنّع: {tot_prod_d} باب · {tot_prod_j} جرجوبة · {tot_prod_k} كفر{fin_summary}"
-            "   ·   اسحب عناوين الأعمدة للترتيب أو اضغط «الأعمدة» للإخفاء/الإظهار"
+            "   ·   الأزرق: الطلب · الكهرماني: التصنيع · الأخضر: التسليم"
         )
+
+        # Update top Donut Ring KPI summary cards
+        if hasattr(self, "kpi_total_card"):
+            total_n = len(rows)
+            denom = float(max(1, total_n))
+            kpi_act = 0
+            kpi_late = 0
+            kpi_full_prod = 0
+            kpi_rem_all = 0.0
+            kpi_tot_usd_all = 0.0
+            for r_k in rows:
+                ono_k = str(r_k[1])
+                dn_k, jn_k, kn_k = _to_int(r_k[8]), _to_int(r_k[9]), _to_int(r_k[10])
+                dg_k, jg_k, kg_k = _to_int(r_k[11]), _to_int(r_k[12]), _to_int(r_k[13])
+                dp_k, jp_k, kp_k = prod_map.get(ono_k, (0, 0, 0))
+                if (dn_k > 0 or jn_k > 0 or kn_k > 0) and dp_k >= dn_k and jp_k >= jn_k and kp_k >= kn_k:
+                    kpi_full_prod += 1
+                if not is_fully_received(dn_k, jn_k, kn_k, dg_k, jg_k, kg_k):
+                    kpi_act += 1
+                    _, tg_k = alerts.get(ono_k, ("-", "ok"))
+                    if tg_k == "red":
+                        kpi_late += 1
+                rem_k = max(0.0, _to_float(r_k[17]))
+                kpi_rem_all += rem_k
+                prc_k, jprc_k, kprc_k = _to_float(r_k[21]), _to_float(r_k[22]), _to_float(r_k[23])
+                mal_k, mc_k, mp_k = str(r_k[24] or "").strip(), _to_float(r_k[25]), _to_float(r_k[26])
+                mal_sub_k = 0.0 if mal_k == "لا" else mp_k * mc_k
+                tot_k = prc_k * dn_k + jprc_k * jn_k + kprc_k * kn_k + mal_sub_k
+                kpi_tot_usd_all += max(tot_k, rem_k)
+
+            kpi_act = st_counts["in_progress"]
+            kpi_full_prod = st_counts["finished_prod"]
+            kpi_late = st_counts["overdue"]
+            self.kpi_total_card.set_metrics(1.0 if total_n > 0 else 0.0, str(total_n), "المعروض حالياً")
+            act_pct = int(round((kpi_act / denom) * 100)) if total_n > 0 else 0
+            self.kpi_active_card.set_metrics(kpi_act / denom if total_n > 0 else 0.0, str(kpi_act), f"{act_pct}% جزئي")
+            fp_pct = int(round((kpi_full_prod / denom) * 100)) if total_n > 0 else 0
+            self.kpi_fp_card.set_metrics(kpi_full_prod / denom if total_n > 0 else 0.0, str(kpi_full_prod), f"{fp_pct}% مخزن مؤقت")
+            late_pct = int(round((kpi_late / denom) * 100)) if total_n > 0 else 0
+            self.kpi_overdue_card.set_metrics(kpi_late / denom if total_n > 0 else 0.0, str(kpi_late), f"{late_pct}% تحتاج متابعة")
+            if show_fin:
+                paid_all = max(0.0, kpi_tot_usd_all - kpi_rem_all)
+                coll_ratio = (paid_all / kpi_tot_usd_all) if kpi_tot_usd_all > 0.01 else 0.0
+                coll_pct = int(round(coll_ratio * 100))
+                self.kpi_rem_card.set_metrics(coll_ratio, f"{coll_pct}%", "نسبة التحصيل", f"${kpi_rem_all:,.2f}")
+            else:
+                self.kpi_rem_card.set_metrics(0.0, "—", "مخفي", "—")
 
     def _fetch_order_row(self, ono: str) -> Optional[tuple]:
         self.db.cur.execute(f"SELECT {ORDERS_SELECT_COLS} FROM orders WHERE order_no=?", (ono,))
@@ -12089,10 +14322,9 @@ class MainWindow(QMainWindow):
 
     def search_invoice(self) -> None:
         q = self.search_entry.text().strip()
-        m = self.month_entry.text().strip()
-        y = self.year_entry.text().strip()
-        if not q and not m and not y:
-            QMessageBox.warning(self, "بحث", "اكتب اسم العميل او رقم الفاتورة، او حدد شهر / سنة")
+        d, m, y = self.date_filter_btn.get_parts()
+        if not q and not d and not m and not y:
+            QMessageBox.warning(self, "بحث", "اكتب اسم العميل او رقم الفاتورة، او حدد التاريخ")
             return
         if q:
             self.db.cur.execute(f"SELECT {ORDERS_SELECT_COLS} FROM orders WHERE order_no=?", (q,))
@@ -12104,9 +14336,10 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def _apply_permissions(self) -> None:
-        role = str(self.current_user.get("role") or "custom")
-        rlabel = ROLE_LABELS.get(role, role).split("(")[0].strip()
-        self.lbl_user_chip.setText(f"{self.current_user.get('full_name') or self.current_user.get('username')} · {rlabel}")
+        uname_disp = str(self.current_user.get("username") or "")
+        fname_disp = str(self.current_user.get("full_name") or uname_disp)
+        if hasattr(self, "user_avatar_btn"):
+            self.user_avatar_btn.set_user(uname_disp, fname_disp)
 
         perm_map = {
             "alerts": self.has_perm("alerts"),
@@ -12123,15 +14356,78 @@ class MainWindow(QMainWindow):
 
         can_edit_orders = self.has_perm("orders_edit")
         can_finance = self.has_perm("finance_view")
+        can_excel = self.has_perm("export_excel")
+        can_admin = self.has_perm("users_admin")
 
         self.btn_new_order_top.setVisible(can_edit_orders)
         self.btn_edit_order.setVisible(can_edit_orders)
-        self.btn_export_excel.setVisible(self.has_perm("export_excel"))
-        self.btn_import_excel.setVisible(self.has_perm("export_excel") and can_edit_orders)
+        if hasattr(self, "btn_excel_menu"):
+            self.btn_excel_menu.setVisible(can_excel or can_admin)
+            self._act_export_excel.setVisible(can_excel)
+            self._act_import_excel.setVisible(can_excel and can_edit_orders)
+            if hasattr(self, "_act_backup_db"):
+                self._act_backup_db.setVisible(can_admin)
+            if hasattr(self, "_act_restore_db"):
+                self._act_restore_db.setVisible(can_admin)
         self.btn_print_client.setVisible(self.has_perm("print_client") and can_finance)
         self.btn_print_prod.setVisible(self.has_perm("print_prod"))
+        if hasattr(self, "kpi_rem_card"):
+            self.kpi_rem_card.setVisible(can_finance)
         if hasattr(self, "table"):
-            self.table.setColumnHidden(9, (not can_finance) or ("remaining" in getattr(self, "_orders_col_hidden", set())))
+            self.table.setColumnHidden(ORDERS_REM_COL_IDX, (not can_finance) or ("remaining" in getattr(self, "_orders_col_hidden", set())))
+
+    def backup_database(self) -> None:
+        if not self.has_perm("users_admin"):
+            QMessageBox.warning(self, "صلاحيات", "هذه الميزة مخصصة للمدير فقط.")
+            return
+        default_name = f"doors_backup_{datetime.now().strftime('%Y-%m-%d_%H-%M')}.db"
+        fp, _ = QFileDialog.getSaveFileName(
+            self,
+            "حفظ نسخة احتياطية من قاعدة البيانات",
+            str(BASE_DIR / default_name),
+            "SQLite Database (*.db);;All Files (*)",
+        )
+        if not fp:
+            return
+        try:
+            sz = self.db.backup_to(Path(fp))
+            kb = max(1, round(sz / 1024))
+            QMessageBox.information(
+                self,
+                "نسخ احتياطي",
+                f"تم حفظ النسخة الاحتياطية بنجاح ✅\nالحجم: {kb:,} كيلوبايت\nالمسار:\n{fp}",
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "خطأ", f"تعذّر حفظ النسخة الاحتياطية:\n{e}")
+
+    def restore_database(self) -> None:
+        if not self.has_perm("users_admin"):
+            QMessageBox.warning(self, "صلاحيات", "هذه الميزة مخصصة للمدير فقط.")
+            return
+        ans = QMessageBox.warning(
+            self,
+            "استعادة نسخة احتياطية",
+            "سيتم استبدال قاعدة البيانات الحالية بالنسخة التي ستختارها.\n(سيتم حفظ نسخة أمان تلقائية من البيانات الحالية قبل الاستعادة).\nهل تريد المتابعة؟",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        fp, _ = QFileDialog.getOpenFileName(
+            self,
+            "اختيار ملف النسخة الاحتياطية",
+            str(BASE_DIR),
+            "SQLite Database (*.db *.sqlite *.sqlite3);;All Files (*)",
+        )
+        if not fp:
+            return
+        ok, msg = self.db.restore_from(Path(fp))
+        if not ok:
+            QMessageBox.warning(self, "استعادة النسخة", msg)
+            return
+        self.refresh()
+        self.refresh_warehouse_badge()
+        QMessageBox.information(self, "استعادة النسخة", msg)
 
     def switch_user(self) -> None:
         dlg = LoginDialog(self.db, self)
@@ -12724,6 +15020,11 @@ def main() -> None:
     app.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
     app.setFont(QFont("Segoe UI", 12))
     app.setStyleSheet(MODERN_QSS)
+    tip_pal = app.palette()
+    tip_pal.setColor(QPalette.ColorRole.ToolTipBase, QColor("#0F172A"))
+    tip_pal.setColor(QPalette.ColorRole.ToolTipText, QColor("#FFFFFF"))
+    QToolTip.setPalette(tip_pal)
+    QToolTip.setFont(QFont("Segoe UI", 10, QFont.Weight.DemiBold))
 
     logo_file = find_app_logo()
     if logo_file is not None:

@@ -17,11 +17,11 @@ import {
   DeliveryStatus,
   DoorOrder,
   DropdownLists,
+  LockTypeItem,
   WarehouseItem,
 } from '../types';
 import {
   calculateOrder,
-  formatIqd,
   formatUsd,
   getOrderProducedTotals,
   isOrderPendingSiraj,
@@ -45,6 +45,7 @@ interface OrderFormProps {
   lists: DropdownLists;
   warehouseItems?: WarehouseItem[];
   bomRules?: BomRule[];
+  lockTypeItems?: LockTypeItem[];
   canEdit?: boolean;
   canDelete?: boolean;
   canFinance?: boolean;
@@ -74,6 +75,7 @@ export const OrderForm: React.FC<OrderFormProps> = ({
   lists,
   warehouseItems = [],
   bomRules = [],
+  lockTypeItems = [],
   canEdit = true,
   canDelete = true,
   canFinance = true,
@@ -670,14 +672,52 @@ export const OrderForm: React.FC<OrderFormProps> = ({
             </div>
             <div>
               <label className={labelCls}>نوع الكيلون</label>
-              <select
-                disabled={!canEdit}
-                value={order.lockType}
-                onChange={(e) => updateField('lockType', e.target.value)}
-                className={selectCls}
-              >
-                {renderSelectOptions(lists.lockTypes, order.lockType)}
-              </select>
+              {(() => {
+                const lockOptions = Array.from(
+                  new Set([
+                    ...lockTypeItems.map((l) => l.name),
+                    ...lists.lockTypes,
+                  ].filter(Boolean))
+                );
+                const selectedLock = lockTypeItems.find(
+                  (l) => l.name.trim().toLowerCase() === (order.lockType || '').trim().toLowerCase()
+                );
+                return (
+                  <>
+                    <select
+                      disabled={!canEdit}
+                      value={order.lockType}
+                      onChange={(e) => updateField('lockType', e.target.value)}
+                      className={selectCls}
+                    >
+                      {renderSelectOptions(lockOptions, order.lockType)}
+                    </select>
+                    {selectedLock && (
+                      <div className="mt-1.5 flex items-center gap-2 px-2 py-1 rounded-lg bg-slate-50 border border-slate-200 text-[11px]">
+                        {selectedLock.imageData ? (
+                          <img
+                            src={selectedLock.imageData}
+                            alt={selectedLock.name}
+                            className="w-7 h-7 rounded object-cover border border-slate-200 shrink-0"
+                          />
+                        ) : null}
+                        <span className="text-slate-600 truncate">
+                          المتوفر:{' '}
+                          <strong
+                            className={`font-mono-tabular ${
+                              selectedLock.name !== 'بدون' && selectedLock.qty <= selectedLock.minAlert
+                                ? 'text-rose-700'
+                                : 'text-emerald-700'
+                            }`}
+                          >
+                            {selectedLock.name === 'بدون' ? '—' : selectedLock.qty}
+                          </strong>
+                        </span>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
             </div>
           </div>
 
@@ -736,15 +776,17 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                   </select>
                 </div>
                 <div>
-                  <label className={labelCls}>سعر الصرف</label>
+                  <label className={labelCls}>سعر الصرف (عند الدفع بالدينار فقط)</label>
                   <input
                     type="number"
                     min={1}
                     step="10"
-                    readOnly={!canEdit}
-                    value={order.exchangeRate}
+                    disabled={order.currency === 'USD'}
+                    readOnly={!canEdit || order.currency === 'USD'}
+                    value={order.currency === 'USD' ? '' : order.exchangeRate}
+                    placeholder={order.currency === 'USD' ? 'غير مطلوب للدولار' : '1500'}
                     onChange={(e) => handleNumberChange('exchangeRate', e.target.value)}
-                    className={`${inputCls} font-mono-tabular`}
+                    className={`${inputCls} font-mono-tabular disabled:bg-slate-100 disabled:text-slate-400`}
                   />
                 </div>
                 <div>
@@ -767,30 +809,24 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                 </div>
               </div>
 
-              {/* 4 Financial Output Readouts */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 border border-slate-200 rounded-lg bg-slate-50/70 divide-y sm:divide-y-0 sm:divide-x sm:divide-x-reverse divide-slate-200">
+              {/* 3 USD-only Financial Output Readouts */}
+              <div className="grid grid-cols-3 border border-slate-200 rounded-lg bg-slate-50/70 divide-x divide-x-reverse divide-slate-200">
                 <div className="p-2.5">
                   <div className="text-[11px] text-slate-500 mb-0.5">المبلغ الكلي ($)</div>
-                  <div className="font-mono-tabular text-sm font-bold text-emerald-700">
+                  <div className="font-mono-tabular text-sm font-bold text-slate-900">
                     ${formatUsd(calc.totalUsd)}
                   </div>
                 </div>
                 <div className="p-2.5">
-                  <div className="text-[11px] text-slate-500 mb-0.5">العربون ($)</div>
+                  <div className="text-[11px] text-slate-500 mb-0.5">العربون / المدفوع ($)</div>
                   <div className="font-mono-tabular text-sm font-bold text-emerald-700">
                     ${formatUsd(calc.depositUsd)}
                   </div>
                 </div>
                 <div className="p-2.5">
-                  <div className="text-[11px] text-slate-500 mb-0.5">الباقي ($)</div>
+                  <div className="text-[11px] text-slate-500 mb-0.5">المتبقي ($)</div>
                   <div className="font-mono-tabular text-sm font-bold text-rose-700">
                     ${formatUsd(calc.remainingUsd)}
-                  </div>
-                </div>
-                <div className="p-2.5">
-                  <div className="text-[11px] text-slate-500 mb-0.5">الباقي (د.ع)</div>
-                  <div className="font-mono-tabular text-sm font-bold text-rose-700">
-                    {formatIqd(calc.remainingIqd)}
                   </div>
                 </div>
               </div>

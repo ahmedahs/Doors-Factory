@@ -14,6 +14,7 @@ import type {
   DeliveryStatus,
   DoorOrder,
   DropdownLists,
+  LockTypeItem,
   PaymentLog,
   PermissionKey,
   ProductionLog,
@@ -41,6 +42,7 @@ interface SyncTombstones {
   warehouseItems: Record<string, string>;
   bomRules: Record<string, string>;
   trimBomRules?: Record<string, string>;
+  lockTypeItems?: Record<string, string>;
   productionStock: Record<string, string>;
   users: Record<string, string>;
   subLogs: Record<string, string>;
@@ -62,6 +64,7 @@ interface AppDatabaseState {
   warehouseMovements: WarehouseMovement[];
   bomRules: BomRule[];
   trimBomRules?: TrimBomRule[];
+  lockTypeItems?: LockTypeItem[];
   productionStock: ProductionStockItem[];
   productionStockMovements: ProductionStockMovement[];
   users: StoredUserAccount[];
@@ -353,12 +356,26 @@ function buildDefaultWarehouse(): WarehouseItem[] {
   }));
 }
 
+function buildDefaultLockTypes(names: string[] = DEFAULT_LISTS.lockTypes): LockTypeItem[] {
+  const unique = Array.from(new Set([...names.map((n) => String(n || '').trim()).filter(Boolean), 'بدون']));
+  return unique.map((name, idx) => ({
+    id: name === 'بدون' ? 'lock-default-none' : `lock-default-${idx}`,
+    name,
+    qty: 0,
+    minAlert: 0,
+    imageData: '',
+    notes: '',
+    updatedAt: '',
+  }));
+}
+
 function emptyTombstones(): SyncTombstones {
   return {
     orders: {},
     warehouseItems: {},
     bomRules: {},
     trimBomRules: {},
+    lockTypeItems: {},
     productionStock: {},
     users: {},
     subLogs: {},
@@ -376,6 +393,7 @@ function createInitialDb(): AppDatabaseState {
     warehouseItems: buildDefaultWarehouse(),
     warehouseMovements: [],
     bomRules: DEFAULT_BOM_RULES,
+    lockTypeItems: buildDefaultLockTypes(DEFAULT_LISTS.lockTypes),
     productionStock: [],
     productionStockMovements: [],
     users: [],
@@ -390,13 +408,19 @@ function createInitialDb(): AppDatabaseState {
 function normalizeLoadedDb(parsed: Partial<AppDatabaseState>): AppDatabaseState {
   const fallback = createInitialDb();
   const rawTomb = parsed.tombstones || ({} as Partial<SyncTombstones>);
+  const resolvedLists = parsed.lists && Array.isArray(parsed.lists.sizes) ? parsed.lists : fallback.lists;
+  const resolvedLocks =
+    Array.isArray(parsed.lockTypeItems) && parsed.lockTypeItems.length > 0
+      ? parsed.lockTypeItems
+      : buildDefaultLockTypes(Array.isArray(resolvedLists.lockTypes) ? resolvedLists.lockTypes : DEFAULT_LISTS.lockTypes);
   return {
     orders: Array.isArray(parsed.orders) ? parsed.orders : fallback.orders,
-    lists: parsed.lists && Array.isArray(parsed.lists.sizes) ? parsed.lists : fallback.lists,
+    lists: resolvedLists,
     warehouseItems: Array.isArray(parsed.warehouseItems) ? parsed.warehouseItems : fallback.warehouseItems,
     warehouseMovements: Array.isArray(parsed.warehouseMovements) ? parsed.warehouseMovements : [],
     bomRules: Array.isArray(parsed.bomRules) && parsed.bomRules.length > 0 ? parsed.bomRules : fallback.bomRules,
     trimBomRules: Array.isArray(parsed.trimBomRules) ? parsed.trimBomRules : [],
+    lockTypeItems: resolvedLocks,
     productionStock: Array.isArray(parsed.productionStock) ? parsed.productionStock : [],
     productionStockMovements: Array.isArray(parsed.productionStockMovements) ? parsed.productionStockMovements : [],
     users: Array.isArray(parsed.users) ? parsed.users : [],
@@ -408,6 +432,7 @@ function normalizeLoadedDb(parsed: Partial<AppDatabaseState>): AppDatabaseState 
       warehouseItems: rawTomb.warehouseItems && typeof rawTomb.warehouseItems === 'object' ? rawTomb.warehouseItems : {},
       bomRules: rawTomb.bomRules && typeof rawTomb.bomRules === 'object' ? rawTomb.bomRules : {},
       trimBomRules: rawTomb.trimBomRules && typeof rawTomb.trimBomRules === 'object' ? rawTomb.trimBomRules : {},
+      lockTypeItems: rawTomb.lockTypeItems && typeof rawTomb.lockTypeItems === 'object' ? rawTomb.lockTypeItems : {},
       productionStock: rawTomb.productionStock && typeof rawTomb.productionStock === 'object' ? rawTomb.productionStock : {},
       users: rawTomb.users && typeof rawTomb.users === 'object' ? rawTomb.users : {},
       subLogs: rawTomb.subLogs && typeof rawTomb.subLogs === 'object' ? rawTomb.subLogs : {},
@@ -1206,6 +1231,31 @@ async function startServer() {
     res.json({ user: toPublicUser(req.authUser!) });
   });
 
+  // Self-service profile update: display name (fullName) + optional password change (username stays Admin-only)
+  app.post('/api/auth/profile', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const nextFullName = String(req.body?.fullName ?? user.fullName).trim() || user.username;
+    const currentPassword = String(req.body?.currentPassword || '');
+    const newPassword = String(req.body?.newPassword || '');
+    if (newPassword.length > 0) {
+      if (!verifyPassword(currentPassword, user.passwordHash, user.passwordSalt)) {
+        res.status(400).json({ error: 'كلمة المرور الحالية غير صحيحة.' });
+        return;
+      }
+      if (newPassword.length < 4) {
+        res.status(400).json({ error: 'كلمة المرور الجديدة يجب أن تكون 4 أحرف على الأقل.' });
+        return;
+      }
+      const { hashHex, saltHex } = hashPassword(newPassword);
+      user.passwordHash = hashHex;
+      user.passwordSalt = saltHex;
+    }
+    user.fullName = nextFullName;
+    user.updatedAt = nowIso();
+    await persistDb();
+    res.json({ user: toPublicUser(user), token: signSessionToken(user) });
+  });
+
   // Bootstrap operational data (role-filtered & financially redacted for non-finance users)
   app.get('/api/bootstrap', requireAuth, (req: AuthenticatedRequest, res) => {
     const user = req.authUser!;
@@ -1220,6 +1270,7 @@ async function startServer() {
       warehouseItems: canWarehouse ? db.warehouseItems : [],
       warehouseMovements: hasPerm(user, 'warehouse') ? db.warehouseMovements : [],
       bomRules: canWarehouse ? db.bomRules : [],
+      lockTypeItems: canWarehouse ? db.lockTypeItems || [] : [],
       lists: db.lists,
       productionStock: canProdStock ? db.productionStock.filter((s) => s.qty > 0) : [],
       productionStockMovements: canProdStock ? db.productionStockMovements : [],
@@ -1239,6 +1290,7 @@ async function startServer() {
       warehouseItems: canWarehouse ? db.warehouseItems : [],
       warehouseMovements: hasPerm(user, 'warehouse') ? db.warehouseMovements : [],
       bomRules: canWarehouse ? db.bomRules : [],
+      lockTypeItems: canWarehouse ? db.lockTypeItems || [] : [],
       lists: db.lists,
       productionStock: canProdStock ? db.productionStock.filter((s) => s.qty > 0) : [],
       productionStockMovements: canProdStock ? db.productionStockMovements : [],
@@ -1279,6 +1331,7 @@ async function startServer() {
         warehouseItems: snapshot.warehouseItems,
         warehouseMovements: snapshot.warehouseMovements,
         bomRules: snapshot.bomRules,
+        lockTypeItems: snapshot.lockTypeItems,
         lists: snapshot.lists,
         productionStock: snapshot.productionStock,
         productionStockMovements: snapshot.productionStockMovements,
@@ -2016,6 +2069,117 @@ async function startServer() {
     res.json({ bomRules: db.bomRules });
   });
 
+  const syncLockDropdownFromCatalog = () => {
+    const items = Array.isArray(db.lockTypeItems) ? db.lockTypeItems : [];
+    const names = Array.from(new Set(items.map((l) => String(l.name || '').trim()).filter(Boolean)));
+    if (!names.includes('بدون')) names.push('بدون');
+    db.lists = { ...db.lists, lockTypes: names };
+    db.listsUpdatedAt = nowIso();
+  };
+
+  app.post('/api/warehouse/lock-types', requireAuth, requirePerm('warehouse'), async (req, res) => {
+    const b = (req.body || {}) as Record<string, unknown>;
+    const rawId = typeof b.id === 'string' ? b.id.trim() : '';
+    const name = String(b.name || '').trim();
+    if (!name) {
+      res.status(400).json({ error: 'يرجى إدخال اسم نوع الكيلون.' });
+      return;
+    }
+    const qty = Math.max(0, num0(b.qty));
+    const minAlert = Math.max(0, num0(b.minAlert));
+    const notes = String(b.notes || '').trim();
+    const rawImg = typeof b.imageData === 'string' ? b.imageData.trim() : '';
+    const safeImage =
+      rawImg && rawImg.startsWith('data:image/') && rawImg.length <= 220_000 ? rawImg : rawImg === '__KEEP__' ? '__KEEP__' : '';
+
+    if (!Array.isArray(db.lockTypeItems)) db.lockTypeItems = buildDefaultLockTypes(db.lists.lockTypes);
+    if (!db.tombstones) db.tombstones = emptyTombstones();
+    if (!db.tombstones.lockTypeItems) db.tombstones.lockTypeItems = {};
+    const nowTs = nowIso();
+
+    let targetIdx = rawId ? db.lockTypeItems.findIndex((x) => x.id === rawId) : -1;
+    if (targetIdx >= 0) {
+      const oldItem = db.lockTypeItems[targetIdx];
+      const conflict = db.lockTypeItems.find(
+        (x, i) => i !== targetIdx && x.name.trim().toLowerCase() === name.toLowerCase()
+      );
+      if (conflict) {
+        res.status(400).json({ error: `يوجد كيلون آخر بنفس الاسم: ${name}` });
+        return;
+      }
+      const nextImg = safeImage === '__KEEP__' ? oldItem.imageData || '' : safeImage;
+      delete db.tombstones.lockTypeItems[oldItem.id];
+      db.lockTypeItems[targetIdx] = {
+        ...oldItem,
+        name,
+        qty,
+        minAlert,
+        imageData: nextImg,
+        notes,
+        updatedAt: nowTs,
+      };
+      if (oldItem.name && oldItem.name !== name) {
+        db.orders = db.orders.map((o) =>
+          o.lockType === oldItem.name ? { ...o, lockType: name, updatedAt: nowTs } : o
+        );
+      }
+    } else {
+      targetIdx = db.lockTypeItems.findIndex((x) => x.name.trim().toLowerCase() === name.toLowerCase());
+      if (targetIdx >= 0) {
+        const oldItem = db.lockTypeItems[targetIdx];
+        const nextImg =
+          safeImage === '__KEEP__' || safeImage === '' ? oldItem.imageData || '' : safeImage;
+        delete db.tombstones.lockTypeItems[oldItem.id];
+        db.lockTypeItems[targetIdx] = {
+          ...oldItem,
+          name,
+          qty,
+          minAlert,
+          imageData: nextImg,
+          notes,
+          updatedAt: nowTs,
+        };
+      } else {
+        const newId = rawId || `lock-${crypto.randomBytes(4).toString('hex')}`;
+        delete db.tombstones.lockTypeItems[newId];
+        db.lockTypeItems.push({
+          id: newId,
+          name,
+          qty,
+          minAlert,
+          imageData: safeImage === '__KEEP__' ? '' : safeImage,
+          notes,
+          updatedAt: nowTs,
+        });
+      }
+    }
+
+    syncLockDropdownFromCatalog();
+    await persistDb();
+    res.json({ lockTypeItems: db.lockTypeItems, lists: db.lists });
+  });
+
+  app.delete('/api/warehouse/lock-types/:id', requireAuth, requirePerm('warehouse'), async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    if (!Array.isArray(db.lockTypeItems)) db.lockTypeItems = buildDefaultLockTypes(db.lists.lockTypes);
+    const target = db.lockTypeItems.find((x) => x.id === id);
+    if (!target) {
+      res.status(404).json({ error: 'نوع الكيلون غير موجود.' });
+      return;
+    }
+    if (target.name.trim() === 'بدون') {
+      res.status(400).json({ error: 'لا يمكن حذف خيار «بدون».' });
+      return;
+    }
+    db.lockTypeItems = db.lockTypeItems.filter((x) => x.id !== id);
+    if (!db.tombstones) db.tombstones = emptyTombstones();
+    if (!db.tombstones.lockTypeItems) db.tombstones.lockTypeItems = {};
+    db.tombstones.lockTypeItems[id] = nowIso();
+    syncLockDropdownFromCatalog();
+    await persistDb();
+    res.json({ lockTypeItems: db.lockTypeItems, lists: db.lists });
+  });
+
   app.post('/api/warehouse/reset-defaults', requireAuth, requirePerm('warehouse'), async (_req, res) => {
     const updatedExisting = db.warehouseItems.map((it) => {
       const spec = DEFAULT_WAREHOUSE_SPECS.find((s) => s.name === it.name);
@@ -2049,6 +2213,48 @@ async function startServer() {
   });
 
   /* -------------------- Production Surplus Stock Routes -------------------- */
+
+  app.post('/api/production-stock', requireAuth, requirePerm('production_stock'), async (req, res) => {
+    const rawType = String(req.body?.itemType || 'باب').trim();
+    const itemType: 'باب' | 'جرجوبة' | 'كفرات' =
+      rawType === 'جرجوبة' ? 'جرجوبة' : rawType === 'كفرات' || rawType === 'كفر' ? 'كفرات' : 'باب';
+    const qty = int0(req.body?.qty);
+    if (qty <= 0) {
+      res.status(400).json({ error: 'يرجى إدخال عدد أكبر من صفر.' });
+      return;
+    }
+    const now = nowIso();
+    const createdDate = String(req.body?.createdDate || new Date().toISOString().slice(0, 10)).trim();
+    const sourceOrderNo = String(req.body?.sourceOrderNo || 'إدخال يدوي').trim() || 'إدخال يدوي';
+    const notes = String(req.body?.notes || '').trim();
+    const id = `ps-m-${Date.now()}-${qty}`;
+    db.productionStock.unshift({
+      id,
+      itemType,
+      measure: String(req.body?.measure || '').trim(),
+      color: String(req.body?.color || '').trim(),
+      model: String(req.body?.model || '').trim(),
+      qty,
+      sourceOrderNo,
+      createdDate,
+      notes,
+      updatedAt: now,
+    });
+    db.productionStockMovements.unshift({
+      id: `psm-m-${Date.now()}`,
+      stockId: id,
+      moveType: 'إدخال يدوي',
+      qty,
+      moveDate: createdDate,
+      refOrderNo: sourceOrderNo,
+      notes,
+    });
+    await persistDb();
+    res.json({
+      productionStock: db.productionStock.filter((s) => s.qty > 0),
+      productionStockMovements: db.productionStockMovements,
+    });
+  });
 
   app.post('/api/production-stock/:id/use', requireAuth, requirePerm('production_stock'), async (req, res) => {
     const item = db.productionStock.find((s) => s.id === req.params.id);
@@ -2328,11 +2534,13 @@ async function startServer() {
       warehouseMovements?: WarehouseMovement[];
       bomRules?: BomRule[];
       trimBomRules?: TrimBomRule[];
+      lockTypeItems?: LockTypeItem[];
       productionStock?: ProductionStockItem[];
       productionStockMovements?: ProductionStockMovement[];
       users?: StoredUserAccount[];
       settings?: { maxUsersLimit?: number };
       tombstones?: Partial<SyncTombstones>;
+      incremental?: boolean;
     };
 
     const tsMax = (a?: string, b?: string) => (!a ? b || '' : !b ? a : a >= b ? a : b);
@@ -2354,6 +2562,7 @@ async function startServer() {
       warehouseItems: mergeTombDict(sTomb.warehouseItems, cTomb.warehouseItems),
       bomRules: mergeTombDict(sTomb.bomRules, cTomb.bomRules),
       trimBomRules: mergeTombDict(sTomb.trimBomRules || {}, cTomb.trimBomRules || {}),
+      lockTypeItems: mergeTombDict(sTomb.lockTypeItems || {}, cTomb.lockTypeItems || {}),
       productionStock: mergeTombDict(sTomb.productionStock, cTomb.productionStock),
       users: mergeTombDict(sTomb.users, cTomb.users),
       subLogs: mergeTombDict(sTomb.subLogs, cTomb.subLogs),
@@ -2363,7 +2572,7 @@ async function startServer() {
     // when desktop sends its real orders so defaults never overwrite or pollute desktop data
     const clientOrders = Array.isArray(body.orders) ? body.orders : [];
     const baseServerOrders =
-      !db.hasCloudSyncSeed && clientOrders.length > 0
+      !body.incremental && !db.hasCloudSyncSeed && clientOrders.length > 0
         ? db.orders.filter((o) => Boolean(o.updatedAt))
         : db.orders;
 
@@ -2604,7 +2813,7 @@ async function startServer() {
       }
     }
 
-    if (body.settings && typeof body.settings.maxUsersLimit === 'number' && !db.hasCloudSyncSeed) {
+    if (!body.incremental && body.settings && typeof body.settings.maxUsersLimit === 'number' && !db.hasCloudSyncSeed) {
       db.settings.maxUsersLimit = Math.max(0, Math.floor(body.settings.maxUsersLimit));
     }
 
@@ -2627,11 +2836,51 @@ async function startServer() {
       else if (sT && cT) mergedTrimBoms.push((cT.updatedAt || '') >= (sT.updatedAt || '') ? cT : sT);
     }
 
+    // Merge Lock Types catalog (manual qty, image, notes)
+    const clientLocks = Array.isArray(body.lockTypeItems) ? body.lockTypeItems : [];
+    const sLockMap = new Map((db.lockTypeItems || []).map((l) => [l.id, l]));
+    const cLockMap = new Map(clientLocks.map((l) => [l.id, l]));
+    const allLockIds = new Set([...sLockMap.keys(), ...cLockMap.keys()]);
+    const lockTombs = mergedTombs.lockTypeItems || {};
+    const mergedLocksByName = new Map<string, LockTypeItem>();
+    for (const lid of allLockIds) {
+      const delTs = lockTombs[lid] || '';
+      const sL = sLockMap.get(lid);
+      const cL = cLockMap.get(lid);
+      const latestTs = tsMax(sL?.updatedAt, cL?.updatedAt);
+      if (delTs && (!latestTs || delTs >= latestTs)) continue;
+      if (delTs && latestTs > delTs) delete lockTombs[lid];
+      let chosen: LockTypeItem | undefined;
+      if (sL && !cL) chosen = sL;
+      else if (!sL && cL) chosen = cL;
+      else if (sL && cL) {
+        const cWins = (cL.updatedAt || '') >= (sL.updatedAt || '');
+        const win = cWins ? cL : sL;
+        const lose = cWins ? sL : cL;
+        chosen = { ...win, imageData: win.imageData || lose.imageData || '' };
+      }
+      if (!chosen || !chosen.name?.trim()) continue;
+      const key = chosen.name.trim().toLowerCase();
+      const prev = mergedLocksByName.get(key);
+      if (!prev || (chosen.updatedAt || '') >= (prev.updatedAt || '')) {
+        mergedLocksByName.set(key, {
+          ...chosen,
+          imageData: chosen.imageData || prev?.imageData || '',
+        });
+      }
+    }
+    const mergedLocks = Array.from(mergedLocksByName.values());
+    if (!mergedLocks.some((l) => l.name.trim() === 'بدون')) {
+      mergedLocks.push({ id: 'lock-default-none', name: 'بدون', qty: 0, minAlert: 0, imageData: '', notes: '', updatedAt: '' });
+    }
+
     db.orders = mergedOrders;
     db.warehouseItems = mergedWhItems;
     db.warehouseMovements = mergedMovs;
     db.bomRules = mergedBoms.length > 0 ? mergedBoms : db.bomRules;
     db.trimBomRules = mergedTrimBoms;
+    db.lockTypeItems = mergedLocks;
+    syncLockDropdownFromCatalog();
     db.productionStock = mergedPs;
     db.productionStockMovements = mergedPsMovs;
     if (mergedUsers.length > 0) db.users = mergedUsers;
@@ -2652,6 +2901,7 @@ async function startServer() {
       warehouseMovements: db.warehouseMovements,
       bomRules: db.bomRules,
       trimBomRules: db.trimBomRules,
+      lockTypeItems: db.lockTypeItems,
       productionStock: db.productionStock,
       productionStockMovements: db.productionStockMovements,
       users: db.users,
