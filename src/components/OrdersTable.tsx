@@ -12,6 +12,7 @@ import {
   Printer,
   MoreVertical,
   Phone,
+  Tag,
 } from 'lucide-react';
 import { DoorOrder, FilterState, OrderSortOption } from '../types';
 import {
@@ -35,6 +36,7 @@ interface OrdersTableProps {
   onOpenSiraj: (order: DoorOrder) => void;
   onPrintCustomer?: (order: DoorOrder) => void;
   onPrintProduction?: (order: DoorOrder) => void;
+  onPrintLabels?: (order: DoorOrder) => void;
   onStatusFilterChange: (status: FilterState['statusFilter']) => void;
   onSortChange: (sortBy: OrderSortOption) => void;
   onResetFilters: () => void;
@@ -79,6 +81,7 @@ export const OrdersTable: React.FC<OrdersTableProps> = ({
   onOpenSiraj,
   onPrintCustomer,
   onPrintProduction,
+  onPrintLabels,
   onStatusFilterChange,
   onSortChange,
   onResetFilters,
@@ -550,6 +553,19 @@ export const OrdersTable: React.FC<OrdersTableProps> = ({
                           <span>دفعات</span>
                         </button>
                       )}
+                      {canProduction && onPrintLabels && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectOrder(item);
+                            onPrintLabels(item);
+                          }}
+                          className="min-h-11 px-2 inline-flex items-center justify-center gap-1 rounded-lg text-xs font-bold bg-white text-slate-800 border border-slate-300 active:bg-slate-100 cursor-pointer"
+                        >
+                          <Tag className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+                          <span>ليبل</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
@@ -838,6 +854,20 @@ export const OrdersTable: React.FC<OrdersTableProps> = ({
             </button>
           )}
           <div className="my-1 border-t border-slate-100" />
+          {canProduction && onPrintLabels && (
+            <button
+              type="button"
+              onClick={() => {
+                const target = contextMenu.order;
+                setContextMenu(null);
+                onPrintLabels(target);
+              }}
+              className="w-full px-3 py-2 text-right flex items-center gap-2 text-slate-800 hover:bg-teal-50 hover:text-teal-800 transition-colors cursor-pointer"
+            >
+              <Tag className="w-4 h-4 text-teal-700" />
+              <span className="font-semibold">طباعة ليبل الطلب (A4)</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {

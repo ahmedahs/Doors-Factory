@@ -1705,19 +1705,29 @@ BEGIN
   -- ========================
   ELSIF p_action = 'updateOwnProfile' THEN
     DECLARE
-      v_uid bigint := (v_user->>'id')::bigint;
+      v_uid bigint := COALESCE((v_user->>'id')::bigint, -1);
+      v_uname_match text := lower(trim(COALESCE(v_user->>'username', '')));
       v_uidx int := -1; v_target jsonb := NULL;
       v_cur_pw text := COALESCE(p_body->>'currentPassword', '');
       v_new_pw text := COALESCE(p_body->>'newPassword', '');
       v_full_name text := trim(COALESCE(p_body->>'fullName', ''));
+      v_ver text;
       v_salt text; v_hash text;
     BEGIN
       FOR i IN 0..GREATEST(-1, jsonb_array_length(v_users) - 1) LOOP
-        IF ((v_users->i->>'id')::bigint) = v_uid THEN v_target := v_users->i; v_uidx := i; EXIT; END IF;
+        IF ((v_users->i->>'id')::bigint) = v_uid
+           OR (v_uname_match <> '' AND lower(trim(COALESCE(v_users->i->>'username', ''))) = v_uname_match) THEN
+          v_target := v_users->i;
+          v_uidx := i;
+          EXIT;
+        END IF;
       END LOOP;
       IF v_target IS NULL THEN RAISE EXCEPTION 'الحساب غير موجود.'; END IF;
       IF length(v_new_pw) > 0 THEN
-        IF NOT public._pwa_verify_password(v_cur_pw, v_target->>'passwordHash', v_target->>'passwordSalt') THEN
+        v_ver := public._pwa_verify_password(v_cur_pw, v_target->>'passwordHash', v_target->>'passwordSalt');
+        IF v_ver = 'legacy_scrypt' THEN
+          RAISE EXCEPTION 'كلمة مرور هذا الحساب بصيغة قديمة؛ يرجى إعادة تعيينها من حاسبة المدير ثم المزامنة.';
+        ELSIF v_ver <> 'ok' THEN
           RAISE EXCEPTION 'كلمة المرور الحالية غير صحيحة.';
         END IF;
         IF length(v_new_pw) < 4 THEN
@@ -1728,13 +1738,15 @@ BEGIN
         v_target := v_target || jsonb_build_object(
           'passwordHash', v_hash,
           'passwordSalt', v_salt,
-          'updatedAt', v_now_iso
+          'updatedAt', v_now_iso,
+          'permissionsUpdatedAt', v_now_iso
         );
       END IF;
       IF length(v_full_name) > 0 THEN
         v_target := v_target || jsonb_build_object(
           'fullName', v_full_name,
-          'updatedAt', v_now_iso
+          'updatedAt', v_now_iso,
+          'permissionsUpdatedAt', v_now_iso
         );
       END IF;
       -- Never allow changing username (login ID) via self-service

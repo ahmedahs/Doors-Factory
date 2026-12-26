@@ -1250,8 +1250,10 @@ async function startServer() {
       user.passwordHash = hashHex;
       user.passwordSalt = saltHex;
     }
+    const stamp = nowIso();
     user.fullName = nextFullName;
-    user.updatedAt = nowIso();
+    user.updatedAt = stamp;
+    user.permissionsUpdatedAt = stamp;
     await persistDb();
     res.json({ user: toPublicUser(user), token: signSessionToken(user) });
   });
@@ -2785,8 +2787,8 @@ async function startServer() {
           updatedAt: cU.updatedAt || nowIso(),
         });
       } else if (sU && cU) {
-        const sPermTs = sU.permissionsUpdatedAt || sU.updatedAt || '';
-        const cPermTs = cU.permissionsUpdatedAt || cU.updatedAt || '';
+        const sPermTs = tsMax(sU.permissionsUpdatedAt, sU.updatedAt);
+        const cPermTs = tsMax(cU.permissionsUpdatedAt, cU.updatedAt);
         const cWins = cPermTs > sPermTs;
         const win = cWins ? cU : sU;
         mergedUsers.push({

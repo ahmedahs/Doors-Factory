@@ -114,6 +114,7 @@ import {
   getLocalUserAvatar,
 } from './components/ExtraModals';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { LabelPrintModal } from './components/LabelPrintModal';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
   buildOrderHashMap,
@@ -193,6 +194,7 @@ export default function App() {
   const [sirajModalOrder, setSirajModalOrder] = useState<DoorOrder | null>(null);
   const [printMode, setPrintMode] = useState<PrintMode>(null);
   const [printModalOrder, setPrintModalOrder] = useState<DoorOrder | null>(null);
+  const [labelModalOrder, setLabelModalOrder] = useState<DoorOrder | null>(null);
 
   const csvImportRef = useRef<HTMLInputElement>(null);
   const excelMenuRef = useRef<HTMLDivElement>(null);
@@ -2012,6 +2014,10 @@ export default function App() {
                     setPrintModalOrder(order);
                     setPrintMode('production');
                   }}
+                  onPrintLabels={(order) => {
+                    if (!canProduction) return;
+                    setLabelModalOrder(order);
+                  }}
                   onStatusFilterChange={(statusFilter) => setFilters({ ...filters, statusFilter })}
                   onSortChange={(sortBy) => setFilters({ ...filters, sortBy })}
                   onResetFilters={handleResetFilters}
@@ -2569,6 +2575,12 @@ export default function App() {
             setPrintMode(null);
             setPrintModalOrder(null);
           }}
+        />
+      )}
+      {labelModalOrder && canProduction && (
+        <LabelPrintModal
+          order={labelModalOrder}
+          onClose={() => setLabelModalOrder(null)}
         />
       )}
 

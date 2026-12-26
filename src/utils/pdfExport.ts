@@ -476,3 +476,204 @@ export async function downloadOrShareOrderPdf(
   setTimeout(() => URL.revokeObjectURL(url), 5000);
   return 'downloaded';
 }
+
+/* -------------------------------------------------------------------------- */
+/* A4 Adhesive Labels (2 cols × 6 rows = 12 labels per sheet)                 */
+/* Coordinates extracted directly from user's A4 label PDF (210 × 297 mm)     */
+/* -------------------------------------------------------------------------- */
+
+export const LABEL_PAGE_W_MM = 210;
+export const LABEL_PAGE_H_MM = 297;
+export const LABEL_BOX_W_MM = 76.0;
+export const LABEL_BOX_H_MM = 34.5;
+// RTL slot order: slot 1 = top-right (120.7mm), slot 2 = top-left (12.7mm), etc.
+export const LABEL_COL_LEFT_MM = [120.7, 12.7] as const;
+export const LABEL_ROW_TOP_MM = [12.7, 56.4, 99.3, 143.6, 187.7, 232.0] as const;
+export const LABELS_PER_PAGE = 12;
+
+export interface LabelSheetSlot {
+  slotNumber: number; // 1..12
+  leftMm: number;
+  topMm: number;
+  labelIndex: number | null; // 1..count if filled, null if blank/skipped
+}
+
+export function buildLabelPages(totalCount: number, startSlot: number): LabelSheetSlot[][] {
+  const safeCount = Math.max(1, Math.min(500, Math.floor(totalCount || 1)));
+  const safeStart = Math.max(1, Math.min(LABELS_PER_PAGE, Math.floor(startSlot || 1)));
+  const pages: LabelSheetSlot[][] = [];
+  let remaining = safeCount;
+  let nextLabelNo = 1;
+  let pageIdx = 0;
+
+  while (remaining > 0) {
+    const firstActive = pageIdx === 0 ? safeStart : 1;
+    const slots: LabelSheetSlot[] = [];
+    for (let s = 1; s <= LABELS_PER_PAGE; s++) {
+      const row = Math.floor((s - 1) / 2);
+      const col = (s - 1) % 2;
+      const isFilled = s >= firstActive && remaining > 0;
+      slots.push({
+        slotNumber: s,
+        leftMm: LABEL_COL_LEFT_MM[col],
+        topMm: LABEL_ROW_TOP_MM[row],
+        labelIndex: isFilled ? nextLabelNo++ : null,
+      });
+      if (isFilled) remaining--;
+    }
+    pages.push(slots);
+    pageIdx++;
+  }
+
+  return pages;
+}
+
+function drawFitRtlText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  xRight: number,
+  yBaseline: number,
+  maxWidth: number,
+  baseSizePx: number,
+  weight = 500
+): void {
+  const FONT = '"IBM Plex Sans Arabic", system-ui, -apple-system, sans-serif';
+  let size = baseSizePx;
+  ctx.font = `${weight} ${size}px ${FONT}`;
+  while (size > baseSizePx * 0.62 && ctx.measureText(text).width > maxWidth) {
+    size -= 2;
+    ctx.font = `${weight} ${size}px ${FONT}`;
+  }
+  ctx.direction = 'rtl';
+  ctx.textAlign = 'right';
+  ctx.fillText(text, xRight, yBaseline, maxWidth);
+}
+
+export async function generateOrderLabelsPdfBlob(
+  order: DoorOrder,
+  options: {
+    count: number;
+    startSlot: number;
+    showBorder?: boolean;
+  }
+): Promise<{ blob: Blob; filename: string; pageCount: number }> {
+  const { count, startSlot, showBorder = true } = options;
+  if (typeof document !== 'undefined' && document.fonts?.ready) {
+    try {
+      await document.fonts.ready;
+    } catch {
+      // ignore font readiness error
+    }
+  }
+
+  const mmToPx = 2480 / LABEL_PAGE_W_MM; // ~300 DPI A4 width
+  const W = 2480;
+  const H = Math.round(LABEL_PAGE_H_MM * mmToPx); // ~3508
+  const FONT = '"IBM Plex Sans Arabic", system-ui, -apple-system, sans-serif';
+  const pagesData = buildLabelPages(count, startSlot);
+
+  const orderNoText = String(order.orderNumber || '—').trim();
+  const companyLine = `اسم الشركة : ${String(order.customerName || '—').trim()}`;
+  const modelLine = `موديل : ${String(order.model || '—').trim()}`;
+  const colorLine = `اللون: ${String(order.color || '—').trim()}`;
+  const sizeLine = `القياس ${String(order.size || '—').trim()}`;
+
+  const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+
+  for (let pIdx = 0; pIdx < pagesData.length; pIdx++) {
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext('2d')!;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, W, H);
+
+    for (const slot of pagesData[pIdx]) {
+      if (slot.labelIndex === null) continue;
+      const x = slot.leftMm * mmToPx;
+      const y = slot.topMm * mmToPx;
+      const bw = LABEL_BOX_W_MM * mmToPx;
+      const bh = LABEL_BOX_H_MM * mmToPx;
+      const padX = 3.8 * mmToPx;
+
+      if (showBorder) {
+        ctx.strokeStyle = '#0F172A';
+        ctx.lineWidth = Math.max(4, Math.round(0.62 * mmToPx));
+        ctx.strokeRect(x, y, bw, bh);
+      }
+
+      // Order number at top-left (matching PDF reference)
+      ctx.fillStyle = '#0F172A';
+      ctx.direction = 'ltr';
+      ctx.textAlign = 'left';
+      ctx.font = `700 ${Math.round(4.6 * mmToPx)}px ${FONT}`;
+      const orderNoMaxW = bw * 0.24;
+      ctx.fillText(orderNoText, x + padX, y + 7.2 * mmToPx, orderNoMaxW);
+
+      // Right-aligned RTL label lines (4 crisp evenly-spaced rows matching PDF)
+      const xRight = x + bw - padX;
+      const lineMaxW = bw - padX * 2;
+      const topRowMaxW = bw - padX * 2 - orderNoMaxW - 2 * mmToPx;
+      const baseFontPx = Math.round(4.2 * mmToPx);
+
+      ctx.fillStyle = '#0F172A';
+      drawFitRtlText(ctx, companyLine, xRight, y + 7.2 * mmToPx, topRowMaxW, baseFontPx, 600);
+      drawFitRtlText(ctx, modelLine, xRight, y + 15.2 * mmToPx, lineMaxW, baseFontPx, 500);
+      drawFitRtlText(ctx, colorLine, xRight, y + 23.0 * mmToPx, lineMaxW, baseFontPx, 500);
+      drawFitRtlText(ctx, sizeLine, xRight, y + 30.8 * mmToPx, lineMaxW, baseFontPx, 600);
+    }
+
+    if (pIdx > 0) pdf.addPage();
+    const imgData = canvas.toDataURL('image/png');
+    pdf.addImage(imgData, 'PNG', 0, 0, LABEL_PAGE_W_MM, LABEL_PAGE_H_MM, undefined, 'FAST');
+  }
+
+  const safeOrderNo = (order.orderNumber || 'order').replace(/[^\w\u0600-\u06FF-]+/g, '_');
+  const filename = `ليبل_طلب_${safeOrderNo}_A4.pdf`;
+  return { blob: pdf.output('blob'), filename, pageCount: pagesData.length };
+}
+
+export async function downloadOrShareOrderLabelsPdf(
+  order: DoorOrder,
+  options: {
+    count: number;
+    startSlot: number;
+    showBorder?: boolean;
+  },
+  preferShare = false
+): Promise<'shared' | 'downloaded'> {
+  const { blob, filename } = await generateOrderLabelsPdfBlob(order, options);
+  const file = new File([blob], filename, { type: 'application/pdf' });
+
+  if (
+    preferShare &&
+    typeof navigator !== 'undefined' &&
+    typeof navigator.share === 'function' &&
+    typeof navigator.canShare === 'function'
+  ) {
+    try {
+      if (navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          files: [file],
+          title: filename,
+          text: `ليبلات طلب #${order.orderNumber} — ${order.customerName}`,
+        });
+        return 'shared';
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        return 'shared';
+      }
+    }
+  }
+
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  return 'downloaded';
+}

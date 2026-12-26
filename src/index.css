@@ -28,4 +28,23 @@
   .print-only {
     display: block !important;
   }
+  .label-print-root {
+    page: label-sheet;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  .label-print-page {
+    position: relative !important;
+    overflow: hidden !important;
+    box-sizing: border-box !important;
+    break-after: page;
+  }
+  .label-print-page:last-child {
+    break-after: auto;
+  }
+}
+
+@page label-sheet {
+  size: A4 portrait;
+  margin: 0;
 }

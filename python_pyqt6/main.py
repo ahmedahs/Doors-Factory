@@ -9483,7 +9483,7 @@ def apply_delta_response(db: LegacyDoorsDB, snap: dict) -> int:
             ).fetchone()
             ph = str(u.get("passwordHash") or "")
             ps = str(u.get("passwordSalt") or "")
-            u_upd = str(u.get("permissionsUpdatedAt") or u.get("updatedAt") or "")
+            u_upd = max(str(u.get("permissionsUpdatedAt") or ""), str(u.get("updatedAt") or ""))
             if ex_u:
                 loc_u_upd = str(ex_u[2] or "")
                 max_cnt = max(_to_int(ex_u[1]), _to_int(u.get("usageCount")))
@@ -10219,7 +10219,7 @@ def _merge_snapshots(local: dict, remote: dict) -> dict:
 
     # 8. Merge users cleanly (permissionsUpdatedAt/updatedAt wins, preserve passwordHash/max usageCount & tombstones)
     def _u_perm_ts(obj: dict) -> str:
-        return str(obj.get("permissionsUpdatedAt") or obj.get("updatedAt") or "")
+        return max(str(obj.get("permissionsUpdatedAt") or ""), str(obj.get("updatedAt") or ""))
 
     user_tombs = merged_tombs.get("users") or {}
     user_map: dict[str, dict] = {}
@@ -10244,6 +10244,7 @@ def _merge_snapshots(local: dict, remote: dict) -> dict:
             merged_u["lastLogin"] = max(str(newer_u.get("lastLogin") or ""), str(older_u.get("lastLogin") or ""))
             perm_ts = max(_u_perm_ts(newer_u), _u_perm_ts(older_u))
             if perm_ts:
+                merged_u["updatedAt"] = perm_ts
                 merged_u["permissionsUpdatedAt"] = perm_ts
             merged_u["role"] = "admin" if str(merged_u.get("role") or "").strip() == "admin" else "custom"
             user_map[uk] = merged_u
