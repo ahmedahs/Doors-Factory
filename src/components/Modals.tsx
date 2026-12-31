@@ -2005,30 +2005,45 @@ export const DeliveryModal: React.FC<DeliveryModalProps> = ({
                 <label className="block text-sm font-bold text-slate-700 mb-1">أبواب مستلمة</label>
                 <input
                   type="number"
+                  inputMode="numeric"
                   min={0}
-                  value={doorsQty}
-                  onChange={(e) => setDoorsQty(Math.max(0, Number(e.target.value) || 0))}
-                  className="w-full h-10 px-2.5 text-base font-bold font-mono-tabular bg-white border border-slate-300 rounded-lg"
+                  placeholder="0"
+                  value={doorsQty === 0 ? '' : doorsQty}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setDoorsQty(raw === '' ? 0 : Math.max(0, Math.floor(Number(raw) || 0)));
+                  }}
+                  className="w-full h-10 px-2.5 text-base font-bold font-mono-tabular bg-white border border-slate-300 rounded-lg placeholder:text-slate-300"
                 />
               </div>
               <div>
                 <label className="block text-sm font-bold text-slate-700 mb-1">جراجيب مستلمة</label>
                 <input
                   type="number"
+                  inputMode="numeric"
                   min={0}
-                  value={jarQty}
-                  onChange={(e) => setJarQty(Math.max(0, Number(e.target.value) || 0))}
-                  className="w-full h-10 px-2.5 text-base font-bold font-mono-tabular bg-white border border-slate-300 rounded-lg"
+                  placeholder="0"
+                  value={jarQty === 0 ? '' : jarQty}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setJarQty(raw === '' ? 0 : Math.max(0, Math.floor(Number(raw) || 0)));
+                  }}
+                  className="w-full h-10 px-2.5 text-base font-bold font-mono-tabular bg-white border border-slate-300 rounded-lg placeholder:text-slate-300"
                 />
               </div>
               <div>
                 <label className="block text-sm font-bold text-slate-700 mb-1">كفرات مستلمة</label>
                 <input
                   type="number"
+                  inputMode="numeric"
                   min={0}
-                  value={covQty}
-                  onChange={(e) => setCovQty(Math.max(0, Number(e.target.value) || 0))}
-                  className="w-full h-10 px-2.5 text-base font-bold font-mono-tabular bg-white border border-slate-300 rounded-lg"
+                  placeholder="0"
+                  value={covQty === 0 ? '' : covQty}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setCovQty(raw === '' ? 0 : Math.max(0, Math.floor(Number(raw) || 0)));
+                  }}
+                  className="w-full h-10 px-2.5 text-base font-bold font-mono-tabular bg-white border border-slate-300 rounded-lg placeholder:text-slate-300"
                 />
               </div>
               <div>
@@ -2713,30 +2728,45 @@ export const ProductionModal: React.FC<ProductionModalProps> = ({
                 <label className="block text-slate-600 mb-1">أبواب منتجة</label>
                 <input
                   type="number"
+                  inputMode="numeric"
                   min={0}
-                  value={doorsQty}
-                  onChange={(e) => setDoorsQty(Math.max(0, Number(e.target.value) || 0))}
-                  className="w-full h-10 sm:h-9 px-2.5 font-mono-tabular text-sm bg-white border border-slate-200 rounded-lg"
+                  placeholder="0"
+                  value={doorsQty === 0 ? '' : doorsQty}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setDoorsQty(raw === '' ? 0 : Math.max(0, Math.floor(Number(raw) || 0)));
+                  }}
+                  className="w-full h-10 sm:h-9 px-2.5 font-mono-tabular text-base sm:text-sm bg-white border border-slate-200 rounded-lg placeholder:text-slate-300"
                 />
               </div>
               <div>
                 <label className="block text-slate-600 mb-1">جراجيب منتجة</label>
                 <input
                   type="number"
+                  inputMode="numeric"
                   min={0}
-                  value={jarQty}
-                  onChange={(e) => setJarQty(Math.max(0, Number(e.target.value) || 0))}
-                  className="w-full h-10 sm:h-9 px-2.5 font-mono-tabular text-sm bg-white border border-slate-200 rounded-lg"
+                  placeholder="0"
+                  value={jarQty === 0 ? '' : jarQty}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setJarQty(raw === '' ? 0 : Math.max(0, Math.floor(Number(raw) || 0)));
+                  }}
+                  className="w-full h-10 sm:h-9 px-2.5 font-mono-tabular text-base sm:text-sm bg-white border border-slate-200 rounded-lg placeholder:text-slate-300"
                 />
               </div>
               <div>
                 <label className="block text-slate-600 mb-1">كفرات منتجة</label>
                 <input
                   type="number"
+                  inputMode="numeric"
                   min={0}
-                  value={covQty}
-                  onChange={(e) => setCovQty(Math.max(0, Number(e.target.value) || 0))}
-                  className="w-full h-10 sm:h-9 px-2.5 font-mono-tabular text-sm bg-white border border-slate-200 rounded-lg"
+                  placeholder="0"
+                  value={covQty === 0 ? '' : covQty}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setCovQty(raw === '' ? 0 : Math.max(0, Math.floor(Number(raw) || 0)));
+                  }}
+                  className="w-full h-10 sm:h-9 px-2.5 font-mono-tabular text-base sm:text-sm bg-white border border-slate-200 rounded-lg placeholder:text-slate-300"
                 />
               </div>
               <div>
